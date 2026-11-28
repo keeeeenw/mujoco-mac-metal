@@ -40,11 +40,21 @@ PYTORCH_ENABLE_MPS_FALLBACK=0 PYTHONPATH=metal:metal/examples python metal/examp
 The `--headless --check` run asserts actual native behavior: all three balls
 exit the tube and settle on the floor, SDF contacts engage through the
 traverse, penetration stays within the compliant impact bound, and
-native/CPU positions agree to micrometers early and millimeters at settle.
-Cargo-cargo pairs are excluded (staggered starts, budget); the thin tube
-walls are single-sided open mesh (documented SDF sign behavior at rims).
-Mesh-SDF pairs, plugin SDFs, heightfield-SDF and margin stay restricted
-(documented 013 scope), and `sdf_initpoints` above the per-pair budget is
-rejected at lowering.
+native/CPU positions agree across the full 900-step rollout (`6.49e-8 m`
+maximum position difference, `8.08e-8` maximum quaternion difference,
+`24.740 mm` maximum compliant penetration against the `35 mm` bound, and
+`18.403 N` peak native SDF contact force). Loaded 20-step checkpoint replays
+and a bounded native Mac viewer (`109` rendered native steps; `1x playback` in
+the 45-frame / `1.8 s` recorded GIF denotes presentation frame cadence rather
+than interactive wall-clock rate) pass at the same runtime seal. Supplemental
+formed-Hessian stationarity diagnostics exceed `2e-6` at four impact steps
+(`506, 507, 514, 515`) while every step satisfies the configured `1e-5` solver
+stopping tolerance within `5` iterations. Cargo-cargo pairs are excluded
+(staggered starts, budget), and the thin tube walls are an open mesh with
+documented rim sign behavior. Milestone 013 qualifies plugin-free compiled
+octrees, the five pinned bundled SDF providers, all eight rigid collision
+partners (including Plane-SDF and Mesh-SDF), and pair/geom margin and gap;
+heightfield-SDF remains unsupported in pinned MuJoCo 3.10.0 (zero contacts with
+warning), and third-party SDF plugins and flex-SDF retain later milestones.
 
 Lighting and the dark checkerboard match the robotic marble music machine.

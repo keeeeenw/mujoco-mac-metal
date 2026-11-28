@@ -53,12 +53,22 @@ def run(steps=900, mode="metal", check=False, record=None):
         model, batch_size=1, qpos=qpos[None], qvel=qvel[None],
         profile=PROFILE)
 
+  overlay = None
+  if native is not None:
+    from native_contact_overlay import NativeContactOverlay
+    from mujoco_metal.coupled_constraints import lower_coupled_constraints
+    overlay = NativeContactOverlay(model, lower_coupled_constraints(model))
+
   recorder = None
   if record:
     from demo_recording import ComparisonRecorder
-    recorder = ComparisonRecorder(
-        model, record, "SDF Screw Chute",
-        [0.0, 0.0, 0.3], 1.6, azimuth=135, elevation=-25)
+    if native is None:
+      recorder = ComparisonRecorder(
+          model, record, "SDF Screw Chute",
+          [0.0, 0.0, 0.3], 1.6, azimuth=135, elevation=-25)
+    else:
+      from native_contact_overlay import NativeContactRecorder
+      recorder = NativeContactRecorder(model, record, overlay)
 
   max_qpos_error = 0.0
   max_quat_error = 0.0
@@ -66,6 +76,9 @@ def run(steps=900, mode="metal", check=False, record=None):
   end_qpos_error = 0.0
   max_penetration = 0.0
   max_ncon = 0
+  max_native_sdf_force = 0.0
+  max_native_body_torque = 0.0
+  input_qpos = qpos.copy()
   sdf_geoms = {"chute"}
   pos_idx = [0, 1, 2, 7, 8, 9, 14, 15, 16]
   quat_idx = [3, 4, 5, 6, 10, 11, 12, 13, 17, 18, 19, 20]
@@ -80,9 +93,9 @@ def run(steps=900, mode="metal", check=False, record=None):
                              int(reference.contact[c].geom[1]))
       if g1 in sdf_geoms or g2 in sdf_geoms:
         ncon += 1
-        max_penetration = max(max_penetration,
-                              -float(reference.contact[c].dist))
-    max_ncon = max(max_ncon, ncon)
+        if native is None:
+          max_penetration = max(max_penetration,
+                                -float(reference.contact[c].dist))
     if native is None:
       actual.ctrl[:] = 0
       mujoco.mj_step(model, actual)
@@ -95,6 +108,14 @@ def run(steps=900, mode="metal", check=False, record=None):
       actual.qpos[:] = state.qpos[0]
       actual.qvel[:] = state.qvel[0]
       actual.time = float(state.time[0])
+      native_contacts = overlay.read(native.accepted_step)
+      ncon = native_contacts["sdf_count"]
+      # Native reports and captions use accepted native candidates; the CPU
+      # reference remains solely the original trajectory comparison.
+      max_penetration = max(max_penetration, native_contacts["sdf_penetration"])
+      max_native_sdf_force = max(max_native_sdf_force, native_contacts["sdf_force"])
+      max_native_body_torque = max(max_native_body_torque, native_contacts["body_torque"])
+    max_ncon = max(max_ncon, ncon)
     max_qpos_error = max(
         max_qpos_error, float(np.max(np.abs(
             actual.qpos[pos_idx] - reference.qpos[pos_idx]))))
@@ -111,7 +132,11 @@ def run(steps=900, mode="metal", check=False, record=None):
     if recorder is not None:
       extra = (f"t={float(actual.time):.2f}s sdf_n={ncon} "
                f"pen={max_penetration * 1000:.1f}mm")
-      recorder.frame(step, actual, reference, extra=extra)
+      if native is None:
+        recorder.frame(step, actual, reference, extra=extra)
+      else:
+        recorder.frame(step, actual, reference, native_contacts, input_qpos)
+    input_qpos = actual.qpos.copy()
 
   q = actual.qpos
   out = {
@@ -126,6 +151,12 @@ def run(steps=900, mode="metal", check=False, record=None):
       "ballB_xyz": [float(q[7]), float(q[8]), float(q[9])],
       "ballC_xyz": [float(q[14]), float(q[15]), float(q[16])],
   }
+  if native is not None:
+    out.update(
+        contact_measurement_source="native accepted_step public outputs",
+        native_contact_geometry_precision="emitted high-word position/distance",
+        max_native_sdf_force_N=max_native_sdf_force,
+        max_native_body_torque_Nm=max_native_body_torque)
   if recorder is not None:
     recorder.close()
   if check:
