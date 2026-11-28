@@ -1433,7 +1433,7 @@ inline int collide_mesh_sdf_cached(
     device const float* geom_pos,device const float* geom_pos_low,
     device const float* geom_pos_tail,device const float* geom_xmat,
     device const float* geom_xmat_low,device const float* geom_xmat_tail,
-    int geom_world_offset);
+    int geom_world_offset, int mesh_vertex_count);
 
 // Unified Pair Dispatcher
 
@@ -1497,7 +1497,7 @@ inline int collide_pair_mesh_sdf_cached(
     device const float* geom_pos,device const float* geom_pos_low,
     device const float* geom_pos_tail,device const float* geom_xmat,
     device const float* geom_xmat_low,device const float* geom_xmat_tail,
-    int geom_world_offset) {
+    int geom_world_offset, int mesh_vertex_count) {
   bool swapped=(type1>type2);
   int t1=swapped?type2:type1, t2=swapped?type1:type2;
   float3 pos1=swapped?p2:p1, pos2=swapped?p1:p2;
@@ -1508,7 +1508,7 @@ inline int collide_pair_mesh_sdf_cached(
     n=collide_mesh_sdf_cached(gi1,gi2,pos1,quat1,pos2,quat2,
         maxn,record_base,records,scratch_base,scratch,hull,hull_info,
         geom_pos,geom_pos_low,geom_pos_tail,geom_xmat,geom_xmat_low,
-        geom_xmat_tail,geom_world_offset);
+        geom_xmat_tail,geom_world_offset,mesh_vertex_count);
   if (swapped) {
     for (int k=0;k<n;++k) {
       int base=(record_base+k)*37+12;

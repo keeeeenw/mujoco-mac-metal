@@ -41,6 +41,7 @@ inline float qr_sdf(float3 pos, float3x3 mat, float3 size,
     device const int* octinfo, thread float3& normal, thread int& status) {
   float3 ignored;
   if (rg_analytic(6,pos,mat,size,origin,direction,ignored) < 0.0f) return -1.0f;
+  bool sdf_malformed_025=false;
   float3 start = transpose(mat)*(origin-pos);
   float3 unit = normalize(transpose(mat)*direction);
   float a[5], low[5];
@@ -53,7 +54,8 @@ inline float qr_sdf(float3 pos, float3x3 mat, float3 size,
     float3 p = start + unit*total;
     float distance = kind[geom] > 0
         ? sjvalue(sjdistance(kind[geom],p,a,low))
-        : sdf_oct_dist(octree,octinfo[2*geom],octinfo[2*geom+1],p);
+        : sdf_oct_dist(octree,octinfo[2*geom],octinfo[2*geom+1],p,sdf_malformed_025);
+    if (sdf_malformed_025) { status=2; return -1.0f; }
     if (!isfinite(distance)) { status=2; return -1.0f; }
     distance=abs(distance);
     total+=distance;
@@ -61,7 +63,8 @@ inline float qr_sdf(float3 pos, float3x3 mat, float3 size,
       p=start+unit*total;
       float3 g = kind[geom] > 0
           ? plugin_sdf_gradient(kind[geom],p,a,low)
-          : sdf_oct_grad(octree,octinfo[2*geom],octinfo[2*geom+1],p);
+          : sdf_oct_grad(octree,octinfo[2*geom],octinfo[2*geom+1],p,sdf_malformed_025);
+      if (sdf_malformed_025) { status=2; return -1.0f; }
       if (!all(isfinite(g))) { status=2; return -1.0f; }
       float length_g=length(g);
       normal=mat*(length_g < 1e-15f ? float3(1,0,0) : g/length_g);

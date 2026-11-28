@@ -11,6 +11,125 @@ struct FlexDD {
   float tail;
 };
 
+// Exact rounding of finite binary32-word sums, independent of FP contraction.
+// A word is an integer multiple of 2^-149 with magnitude < 2^277 units.
+// At most32 words therefore fit below2^282 in nine uint32 limbs (288 bits).
+// No source-double operation, fixture branch, tolerance or FP sum is used.
+#ifndef MUJOCO_METAL_EXACT_FLOAT_EXPANSION
+#define MUJOCO_METAL_EXACT_FLOAT_EXPANSION
+#include <metal_stdlib>
+using namespace metal;
+
+static inline void mfe_add_term(thread uint* a, uint bits) {
+  uint exponent=(bits>>23)&255u;
+  uint mantissa=bits&0x7fffffu;
+  if(exponent!=0u) mantissa|=0x800000u;
+  int shift=exponent==0u?0:int(exponent)-1;
+  int limb=shift/32, offset=shift%32;
+  ulong carry=ulong(mantissa)<<offset;
+  for(int i=limb;i<9 && carry!=0ul;i++) {
+    ulong sum=ulong(a[i])+(carry&0xfffffffful);
+    a[i]=uint(sum);
+    carry=(carry>>32)+(sum>>32);
+  }
+}
+
+static inline bool mfe_sum(thread const float* words, int count,
+                           thread uint* magnitude, thread uint& sign) {
+  if(count<0 || count>32) return false;
+  uint positive[9]={0},negative[9]={0};
+  for(int i=0;i<count;i++) {
+    uint bits=as_type<uint>(words[i]);
+    if((bits&0x7f800000u)==0x7f800000u) return false;
+    if((bits&0x80000000u)!=0u) mfe_add_term(negative,bits);
+    else mfe_add_term(positive,bits);
+  }
+  int cmp=0;
+  for(int i=8;i>=0;i--) {
+    if(positive[i]!=negative[i]) {cmp=positive[i]>negative[i]?1:-1;break;}
+  }
+  sign=cmp<0?0x80000000u:0u;
+  ulong borrow=0ul;
+  for(int i=0;i<9;i++) {
+    ulong a=cmp<0?negative[i]:positive[i];
+    ulong b=ulong(cmp<0?positive[i]:negative[i])+borrow;
+    magnitude[i]=uint(a-b);
+    borrow=a<b?1ul:0ul;
+  }
+  return true;
+}
+
+static inline int mfe_top(thread const uint* a) {
+  for(int i=8;i>=0;i--) if(a[i]!=0u) return 32*i+31-int(clz(a[i]));
+  return -1;
+}
+static inline uint mfe_bit(thread const uint* a,int bit) {
+  return bit<0 || bit>=288?0u:(a[bit/32]>>(bit%32))&1u;
+}
+static inline bool mfe_any_below(thread const uint* a,int bit) {
+  for(int i=0;i<9;i++) {
+    int n=clamp(bit-32*i,0,32);
+    uint mask=n==32?0xffffffffu:(n==0?0u:((1u<<n)-1u));
+    if((a[i]&mask)!=0u)return true;
+  }
+  return false;
+}
+// Round magnitude in place to a grid of2^cut least-subnormal units.
+static inline void mfe_round(thread uint* a,int cut) {
+  if(cut<=0)return;
+  bool up=mfe_bit(a,cut-1)!=0u &&
+      (mfe_any_below(a,cut-1) || mfe_bit(a,cut)!=0u);
+  for(int i=0;i<9;i++) {
+    int n=clamp(cut-32*i,0,32);
+    uint mask=n==32?0xffffffffu:(n==0?0u:((1u<<n)-1u));
+    a[i]&=~mask;
+  }
+  if(up) {
+    ulong carry=1ul<<(cut%32);
+    for(int i=cut/32;i<9 && carry!=0ul;i++) {
+      ulong sum=ulong(a[i])+carry;a[i]=uint(sum);carry=sum>>32;
+    }
+  }
+}
+// Materialize up to24 consecutive integer bits as an exact float word.
+static inline bool mfe_piece(thread const uint* a,int low,int high,
+                              uint sign,thread float& out) {
+  uint m=0u;
+  for(int b=high;b>=low;b--) m=(m<<1)|mfe_bit(a,b);
+  if(m==0u){out=as_type<float>(sign);return true;}
+  int lead=31-int(clz(m)),exponent=low+lead-149;
+  if(exponent>127 || low<0)return false;
+  uint bits=exponent>=-126
+      ? (uint(exponent+127)<<23)|((m<<(23-lead))&0x7fffffu)
+      : m<<low;
+  out=as_type<float>(sign|bits);return true;
+}
+static inline bool mfe_round32(thread const float* words,int count,
+                                thread float& out) {
+  uint a[9],sign;
+  if(!mfe_sum(words,count,a,sign))return false;
+  int top=mfe_top(a);
+  if(top<0){out=0.0f;return true;}
+  mfe_round(a,max(0,top-23));top=mfe_top(a);
+  if(top>276){out=as_type<float>(sign|0x7f800000u);return true;}
+  return mfe_piece(a,max(0,top-23),top,sign,out);
+}
+// False means a finite53-bit result cannot be held exactly in three float32
+// words (e.g. above float32 range); callers retain their prior domain policy.
+static inline bool mfe_round53(thread const float* words,int count,
+                                thread float& hi,thread float& mid,
+                                thread float& low) {
+  uint a[9],sign;
+  if(!mfe_sum(words,count,a,sign))return false;
+  int top=mfe_top(a);
+  if(top<0){hi=0.0f;mid=0.0f;low=0.0f;return true;}
+  mfe_round(a,max(0,top-52));top=mfe_top(a);
+  return mfe_piece(a,max(0,top-23),top,sign,hi)
+      && mfe_piece(a,max(0,top-47),top-24,sign,mid)
+      && mfe_piece(a,max(0,top-52),top-48,sign,low);
+}
+#endif
+
 struct FlexProjection53 {
   float hi;
   float mid;
@@ -243,6 +362,9 @@ static __attribute__((noinline)) int flex_expansion_compare_value(
 // Metal `double`. This is for source-order mju_dot3 support selection only.
 static __attribute__((noinline)) FlexProjection53 flex_expansion_round53(
     thread const float* expansion, int count) {
+  FlexProjection53 exact;
+  if(mfe_round53(expansion,count,exact.hi,exact.mid,exact.low))return exact;
+
   FlexProjection53 result=FlexProjection53{0.0f,0.0f,0.0f};
   if (count<=0) return result;
   // GrowExpansion preserves the exact sum, but cancellation can leave its

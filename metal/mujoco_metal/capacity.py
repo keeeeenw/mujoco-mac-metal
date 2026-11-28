@@ -22,9 +22,20 @@ the existing status channel.
 """
 
 from dataclasses import dataclass
+import os
 
 import mujoco
 import numpy as np
+
+def cp4_writer_trace_suffix_words():
+    """Diagnostic storage exists only in an explicitly requested CWT build.
+
+    Allocation and source-plan accounting call the same selector. A request
+    made after construction cannot retrofit storage; the arm extent check
+    refuses it. This function never performs numerical work.
+    """
+    return 32 if os.environ.get('MUJOCO_METAL_CP4_WRITER_TRACE', '') == 'arm' else 0
+
 
 # Conservative default budgets carried over from earlier profiles. Callers
 # can raise them explicitly; backing-size, int32-addressing, and memory-budget
@@ -929,7 +940,7 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
       ("next_qvel", b * nv), ("next_qacc", b * nv),
       ("recovery_check_qacc_low", b * nv),
       ("next_time", b), ("next_status", b),
-      ("act_dot", b * na), ("act_vel", b * na),
+      ("act_dot", b * max(na, 1)), ("act_vel", b * max(nu, 1)),
       ("next_act", b * na), ("sensordata", b * nsensordata),
       ("forward_stage_raw_sensor_rollback", b * nsensordata),
       # Conservative transient peak for callback force/activation validation:
@@ -1047,10 +1058,13 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
 
   # Count actual independent sensor constants and persistent buffers. Views
   # of paired outputs and shared distance scenes do not own extra storage.
-  from mujoco_metal.sensor_capacity import sensor_owned_workspace_sizes
+  from mujoco_metal.sensor_capacity import (
+      sensor_owned_workspace_sizes, sensor_inline_argument_peak_bytes)
   sensor_sizes=sensor_owned_workspace_sizes(
       model,b,CapacityLimits(memory_budget_bytes=1 << 62))
   parts.extend(('sensor.'+name,count) for name,count in sensor_sizes.items())
+  if sensor_inline_argument_peak_bytes(model):
+    parts.append(('sensor.tactile_inline_argument_peak', 1))
   parts.extend((('sensor.state_dims',15+b),('sensor.rne_assemble_dims',8+b),
                 ('sensor.rne_post_dims',5+b),('sensor.rne_acc_dims',14+b),
                 ('sensor.initial_hull_info_peak',9)))
@@ -1168,6 +1182,38 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
   if native_actuator_user_workspace_bytes:
     parts.append(("actuator.user_plugin_workspace_elements",
                   (native_actuator_user_workspace_bytes + 3) // 4))
+  # Distinct Smooth uploads/headers, including the shared one-word
+  # no-COO index object; these do not borrow unused derivative scratch.
+  parts.extend((
+      ("model.smooth.tendon_armature", max(ntendon, 1)),
+      ("smooth.bias_derivative_dims_dense", 6),
+      ("smooth.bias_derivative_dims_sparse", 6),
+      ("smooth.bias_empty_index", 1 if effective_edge_count is None else 0),
+  ))
+  # Original Simulation's independent one-RHS DenseSolve backings.
+  # Paired LOW/work/header and world-mask rows above already have identities.
+  if mass_storage == "dense":
+    parts.extend((
+        ("simulation.dense_solver.awake_work", max(b * nv, 1)),
+        ("simulation.dense_solver.awake_dims", 3),
+        ("simulation.dense_solver.awake_flags", 2),
+        ("simulation.dense_solver.factor", max(b * nv * nv, 1)),
+        ("simulation.dense_solver.solution", max(b * nv, 1)),
+        ("simulation.dense_solver.status", b),
+        ("simulation.dense_solver.empty_input", 1),
+        ("simulation.dense_solver.dims", 3),
+    ))
+  # Count compiled history entries without lowering values or creating
+  # mjData. DeviceHistory uploads six words of each type per enabled entry.
+  history_entries = sum(int(entry[0]) > 0
+                        for rows in (model.actuator_history, model.sensor_history)
+                        for entry in rows)
+  parts.extend((
+      ("simulation.damping", nv),
+      ("history.meta", 6 * history_entries),
+      ("history.parameters", 6 * history_entries),
+      ("history.dims", 5),
+  ))
   names = [name for name, _ in parts]
   if len(names) != len(set(names)):
     duplicates = sorted(name for name in set(names) if names.count(name) > 1)
@@ -1349,6 +1395,16 @@ def estimate_workspace(nv, npairs, nslots, nr, nr_joint, neq, batch,
   # covers the zero-contact/zero-row cases too.
   def guarded(n):
     return max(int(n), 1)
+
+  # NON-PRIMARY milestone-013 final-refresh diagnostic suffix: while armed
+  # the out_diagnostics owner carries the disjoint diagnostic tail; account
+  # it explicitly here (labelled, delta-only) so the capacity envelope
+  # matches the armed source-plan declaration exactly. Default OFF: the
+  # gate returns zero delta and the parts/total list is unchanged.
+  from mujoco_metal.final_refresh_trace_contract import (
+      final_refresh_trace_requested as _frt_requested,
+      final_refresh_trace_suffix_words as _frt_words)
+  frt_suffix_bytes = 4 * (_frt_words(b) - 10 * b) if _frt_requested() else 0
   contact_jacobian_words = (b * nc * 6 * v
                             if jacobian_kind == "dense" else 1)
   blocks = max((int(nr) + 255) // 256, 1)
@@ -1362,7 +1418,9 @@ def estimate_workspace(nv, npairs, nslots, nr, nr_joint, neq, batch,
       # [solref(2), solimp(5), margin/gap(2), solreffriction(2),
       # friction(5), source-frame flag(1), weights/impratio pairs(6)] = 23
       # words plus a parallel 23-word source tail plane, shared across worlds.
-      ("pair_const_lo", _bytes(max(int(npairs) * 46, 46))),
+      # CWT storage is separate from the normal numerical plane.
+      ("pair_const_lo", _bytes(max(int(npairs) * 46, 46) +
+                               cp4_writer_trace_suffix_words())),
       ("workspace_J", _bytes(guarded(b * jacobian_words))),
       ("position_context_zero", _bytes(guarded(b * int(nr)))),
       ("position_context", _bytes(guarded(b * int(nr) * 5))),
@@ -1507,7 +1565,13 @@ def estimate_workspace(nv, npairs, nslots, nr, nr_joint, neq, batch,
   contact_force = max(b * nc * 11, 1)
   joint_force = b * max(int(nr_joint), 1)
   _check_i32_elements("force_outputs", contact_force + joint_force)
-  _check_i32_elements("pair_contact_offsets_dims", int(npairs) + 11)
+  _check_i32_elements("pair_contact_offsets_dims", int(npairs) + 11 + nc + 1 + b)
+  if frt_suffix_bytes:
+    # Appended AFTER the original entries so the default-OFF part list and
+    # total stay byte-identical; the label marks the NON-PRIMARY account.
+    parts = parts + (
+        ("out_diagnostics.non_primary_final_refresh_trace_suffix",
+         frt_suffix_bytes),)
   return parts, sum(value for _, value in parts)
 
 
@@ -1612,6 +1676,7 @@ def estimate_capacity(model, batch_size, npairs, nslots, nr, *, neq=0,
   runtime_parts = []
   for name, elements in _runtime_buffer_sizes(
       model, batch, npairs=npairs, rhs_capacity=max(nr + 1, 1),
+      coupled_rows=nr,
       mass_storage=mass_storage,
       legacy_contact_pairs=legacy_contact_pairs,
       legacy_joint_rows=legacy_joint_rows,
@@ -1714,3 +1779,61 @@ def model_component_capacity_limits(model, batch_size):
       max_rows=max(int(lowered.nr), 1),
       max_batch=max(int(batch_size), 1),
   )
+
+
+
+def _gmres_legacy_fk_policy_parts(meta, batch_size):
+    """Original source FK byte policy only; never used as allocation admission."""
+    b = int(batch_size)
+    nq, nv, nj, nb = (int(meta.nq), int(meta.nv), int(meta.njnt), int(meta.nbody))
+    model = getattr(meta, 'model', meta)
+    ng, ns = (int(model.ngeom), int(model.nsite))
+    nmocap = int(model.nmocap)
+    ntree = int(np.max(np.asarray(model.body_treeid), initial=-1)) + 1
+    sizes = {}
+    for name, elements in (('body_parentid', max(nb, 1)), ('body_treeid', max(nb, 1)), ('body_mocapid', max(nb, 1)), ('body_pos', max(nb * 3, 1)), ('body_quat', max(nb * 4, 1)), ('body_ipos', max(nb * 3, 1)), ('body_iquat', max(nb * 4, 1)), ('jnt_type', max(nj, 1)), ('jnt_qposadr', max(nj, 1)), ('jnt_bodyid', max(nj, 1)), ('jnt_pos', max(nj * 3, 1)), ('jnt_axis', max(nj * 3, 1)), ('qpos0', max(nq, 1)), ('geom_bodyid', max(ng, 1)), ('geom_type', max(ng, 1)), ('geom_size', max(ng * 3, 1)), ('geom_pos', max(ng * 3, 1)), ('geom_quat', max(ng * 4, 1)), ('site_bodyid', max(ns, 1)), ('site_pos', max(ns * 3, 1)), ('site_quat', max(ns * 4, 1)), ('actuator_trntype', max(int(model.nu), 1)), ('actuator_trnid', max(int(model.nu) * 2, 1)), ('actuator_gear', max(int(model.nu) * 6, 1)), ('actuator_damping', max(int(model.nu), 1)), ('actuator_dampingpoly', max(int(model.nu) * 2, 1)), ('tendon_treeid', max(int(model.ntendon) * 2, 1)), ('tendon_treenum', max(int(model.ntendon), 1)), ('tendon_j_rowadr', max(int(model.ntendon), 1)), ('tendon_j_rownnz', max(int(model.ntendon), 1)), ('tendon_j_colind', max(int(np.asarray(model.ten_J_colind).size), 1)), ('mass_rowadr', max(nv, 1)), ('mass_rownnz', max(nv, 1)), ('mass_colind', max(int(np.asarray(model.M_colind).size), 1))):
+        sizes[f'passive.fk.model.{name}'] = elements
+    for name, count, width in (('body_pos', nb, 3), ('body_quat', nb, 4), ('geom_pos', ng, 3), ('geom_quat', ng, 4), ('site_pos', ns, 3), ('site_quat', ns, 4), ('inertial_pos', nb, 3), ('inertial_quat', nb, 4), ('joint_anchor', nj, 3), ('joint_axis', nj, 3)):
+        sizes[f'passive.fk.{name}'] = max(b * count * width, 1)
+    sizes.update({'passive.fk.qpos': max(b * nq, 1), 'passive.fk.position_words': max(2 * b * nq, 1), 'passive.fk.dims': 8, 'passive.fk.auxiliary': max((b * nmocap * 7 if nmocap else 1) + nb + b * max(ntree, 1) + b, 1), 'passive.fk.tree_awake': b * max(ntree, 1)})
+    return {name: 4 * elements for name, elements in sizes.items()}
+
+def _gmres_work_policy_bytes(estimate, model, batch_size):
+  """Preserve the pre-accounting-correction budget-to-work selection policy.
+
+  This value selects restart work only. Allocation admission must use the
+  complete corrected estimate, including the selected GMRES/derivative rows
+  and operation lifetimes, before any device allocation or state mutation.
+  The exact source-reversible corrections below are specific to the existing
+  sparse implicit base estimate; they never remove an allocation charge.
+  """
+  if estimate.mass_storage != "block_sparse" or estimate.batch != batch_size:
+    raise ValueError("GMRES work policy requires its sparse base estimate")
+  parts = dict(estimate.memory_breakdown)
+  if len(parts) != len(estimate.memory_breakdown):
+    raise ValueError("GMRES work policy requires unique named components")
+  if any(name.startswith(("implicit_effective.", "velocity_derivative."))
+         for name in parts):
+    raise ValueError("GMRES work policy base must precede selected workspaces")
+  for name in (
+      "model.smooth.tendon_armature", "smooth.bias_derivative_dims_dense",
+      "smooth.bias_derivative_dims_sparse", "smooth.bias_empty_index",
+      "simulation.damping", "history.meta", "history.parameters", "history.dims"):
+    del parts[name]
+  # Original runtime rows use max(b*na,1), including the one-word sentinel.
+  parts["simulation.act_dot"] = 4 * max(int(batch_size) * int(model.na), 1)
+  parts["simulation.act_vel"] = 4 * max(int(batch_size) * int(model.na), 1)
+  # Original estimate_capacity did not forward coupled_rows to the byte pass.
+  parts["model.coupled.row_velocity_scale_low"] = 4
+  canonical_names = (
+      "passive.fk.canonical.static_int", "passive.fk.canonical.static_float",
+      "passive.fk.canonical.pose_output", "passive.fk.canonical.dims",
+      "passive.fk.canonical.auxiliary", "passive.fk.canonical.position_words",
+      "passive.fk.canonical.qpos", "passive.fk.canonical.tree_awake",
+      "passive.fk.canonical.tree_awake_cast", "passive.fk.canonical.all_world_mask")
+  if {name for name in parts if name.startswith("passive.fk.")} != set(canonical_names):
+    raise ValueError("GMRES work policy requires the canonical FK count namespace")
+  for name in canonical_names:
+    del parts[name]
+  parts.update(_gmres_legacy_fk_policy_parts(model, batch_size))
+  return sum(parts.values())

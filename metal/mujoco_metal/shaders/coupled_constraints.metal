@@ -27,6 +27,37 @@ inline bool cc_solver_world_enabled(constant int* dims, int world) {
   return mask_offset >= 0 && dims[mask_offset + world] != 0;
 }
 
+// A rejected current solve owns no physical multiplier or published force.
+// Keep diagnostic matrices/bound history and the nonzero failure status; clear
+// only this world's accepted force channels before returning to public views.
+inline void cc_clear_rejected_world_forces(
+    device float* contact_force, device float* debug,
+    constant int* dims, int world) {
+  int nv = dims[1], nj = dims[2], nc = dims[4], batch = dims[5];
+  int nr = dims[9];
+  int eq_rows = clamp(dims[14], 0, nr);
+  int tendon_rows = clamp(dims[17], 0, nr);
+  int joint_rows = eq_rows + nv + 2 * nj + tendon_rows;
+  for (int i = 0; i < nc * 11; ++i)
+    contact_force[world * nc * 11 + i] = 0.0f;
+  int joint_base = max(batch * nc * 11, 1)
+      + world * max(joint_rows, 1);
+  for (int i = 0; i < joint_rows; ++i)
+    contact_force[joint_base + i] = 0.0f;
+  if (nr > 0) {
+    int prefix = nr * nr + 7 * nr;
+    int header = dims[24] + nr * 10;
+    int low_offset = prefix + dims[header + 15]
+        + 8 * max(nv, 1) + max(nr, 1);
+    int base = world * max(dims[21], prefix);
+    for (int row = 0; row < nr; ++row) {
+      debug[base + nr * nr + 3 * nr + row] = 0.0f;
+      debug[base + low_offset + row] = 0.0f;
+      debug[base + nr * nr + 6 * nr + row] = 0.0f;
+    }
+  }
+}
+
 inline int pair_contact_world_mask_offset(constant int* dims) {
   return 10 + dims[1] + 1 + dims[2];
 }
@@ -838,6 +869,15 @@ kernel void clear_contact_pair_counts(
   contact_count[tid]=0;
 }
 
+// Definition is in the source primitive unit, after the shared record writer.
+inline int contact_plane_sphere_source(
+    device const float* pos, device const float* pos_low,
+    device const float* pos_tail, device const float* matrix,
+    device const float* matrix_low, device const float* matrix_tail,
+    device const float* dimensions, device const float* margin,
+    device float* records, int world, int pair, int a, int b,
+    int ta, int ngeom, int npairs, int ncontacts, int offset);
+
 kernel void contact_produce_generic(
     device const float* geom_pos [[buffer(0)]],
     device const float* geom_quat [[buffer(1)]],
@@ -852,6 +892,12 @@ kernel void contact_produce_generic(
     device const int* mesh_hull_info [[buffer(10)]],
     device int* contact_count [[buffer(11)]],
     device float* contact_records [[buffer(12)]],
+    device const float* geom_pos_low [[buffer(13)]],
+    device const float* geom_pos_tail [[buffer(14)]],
+    device const float* geom_xmat [[buffer(15)]],
+    device const float* geom_xmat_low [[buffer(16)]],
+    device const float* geom_xmat_tail [[buffer(17)]],
+    device const float* pair_margin_source [[buffer(18)]],
     uint tid [[thread_position_in_grid]]) {
   int npairs=dims[1], ncontacts_max=dims[2], batch=dims[3];
   int world=int(tid)/max(npairs,1), pair_idx=int(tid)%max(npairs,1);
@@ -871,6 +917,18 @@ kernel void contact_produce_generic(
   int offsets_base=10;
   int offset=dims[offsets_base+pair_idx];
   int max_con=min(50,dims[offsets_base+pair_idx+1]-offset);
+  if ((ta==0 && tb==2) || (ta==2 && tb==0)) {
+    // A negative pair count is the existing per-world fail-closed sentinel.
+    // Validate this one-candidate output before any record address is used.
+    if (offset<0 || offset>=ncontacts_max || max_con<1) {
+      contact_count[count_index]=-1; return;
+    }
+    contact_count[count_index]=contact_plane_sphere_source(
+        geom_pos,geom_pos_low,geom_pos_tail,geom_xmat,geom_xmat_low,
+        geom_xmat_tail,geom_size,pair_margin_source,contact_records,
+        world,pair_idx,a,b,ta,dims[6],npairs,ncontacts_max,offset);
+    return;
+  }
   if (max_con<=0) return;
   int go=world*dims[6];
   float3 pa=float3(geom_pos[(go+a)*3],geom_pos[(go+a)*3+1],geom_pos[(go+a)*3+2]);
@@ -1019,6 +1077,11 @@ inline bool sdf_stage_decode(device const float* geom_pos,
 
 // Analytic SDF stages keep each registered-function PSO bounded. The source
 // seed order is retained by the host's sequential tile and iteration dispatch.
+// Allocation bounds are separate from mutable per-geom producer metadata.
+// Compare by subtraction/division before forming any indexed span.
+
+
+
 kernel void contact_sdf_seed_init(
     device const float* geom_pos [[buffer(0)]],
     device const float* geom_quat [[buffer(1)]],
@@ -1040,6 +1103,7 @@ kernel void contact_sdf_seed_init(
     device const float* geom_xmat [[buffer(17)]],
     device const float* geom_xmat_low [[buffer(18)]],
     device const float* geom_xmat_tail [[buffer(19)]],
+    device const int* resource_dims [[buffer(20)]],
     uint tid [[thread_position_in_grid]]) {
   int npairs = dims[1], batch = dims[3];
   int tile_count = stage_dims[0], capacity = max(stage_dims[2], 1);
@@ -1055,6 +1119,26 @@ kernel void contact_sdf_seed_init(
   SdfStagePairInput in;
   if (!sdf_stage_decode(geom_pos, geom_quat, geom_size, geom_type,
       pair_geoms, dims, logical_to_packed, stage_dims, tid, tile_count, in)) return;
+  if (!sdf_staged_storage_valid_013(in.canonical_type1,
+      in.canonical1, in.canonical2, dims[6], mesh_hull_info, resource_dims)) {
+    seed_valid[slot] = -1;
+    return;
+  }
+  // Invalid producer metadata is distinct from an ordinary rejected seed.
+  // Preserve it in the existing int32 scratch until native pair finalization.
+  if ((in.canonical_type1 == SDF_SDF &&
+       (mesh_hull_info[in.canonical1 * 9 + 1] <= 0 ||
+        (mesh_hull_info[in.canonical1 * 9] == -2 &&
+         (mesh_hull_info[in.canonical1 * 9 + 5] < 0 ||
+          mesh_hull_info[in.canonical1 * 9 + 1] > 5)))) ||
+      mesh_hull_info[in.canonical2 * 9 + 3] < 0 ||
+      mesh_hull_info[in.canonical2 * 9 + 1] <= 0 ||
+      (mesh_hull_info[in.canonical2 * 9] == -2 &&
+       (mesh_hull_info[in.canonical2 * 9 + 5] < 0 ||
+        mesh_hull_info[in.canonical2 * 9 + 1] > 5))) {
+    seed_valid[slot] = -1;
+    return;
+  }
   // Wide-pose seed init when triple planes are available (fail closed to
   // float32 promotion only if the planes are absent, which the host
   // validates before dispatch).
@@ -1142,7 +1226,7 @@ kernel void contact_sdf_phase_reset(
   if (npairs <= 0 || world >= batch || pair >= npairs || ts >= tile_count ||
       !pair_contact_world_enabled(dims, world)) return;
   int slot = (world * npairs + pair) * capacity + ts;
-  if (seed_valid[slot] == 0) return;
+  if (seed_valid[slot] <= 0) return;
   if (((dims[9] & 1) != 0) && logical_to_packed[world * npairs + pair] < 0)
     return;
   seed_ctrl[slot] = 1;
@@ -1164,7 +1248,9 @@ kernel void contact_sdf_descent_prepare(
     device float* seed_state [[buffer(10)]],
     device int* seed_ctrl [[buffer(11)]],
     device const int* stage_dims [[buffer(12)]],
+    device const int* resource_dims [[buffer(13)]],
     uint tid [[thread_position_in_grid]]) {
+  bool sdf_malformed_024 = false;
   int tile_count = stage_dims[0], npairs = dims[1], batch = dims[3];
   int capacity = max(stage_dims[2], 1), tile = max(tile_count, 1);
   int pw = int(tid) / tile, ts = int(tid) % tile;
@@ -1172,12 +1258,17 @@ kernel void contact_sdf_descent_prepare(
   if (npairs <= 0 || world >= batch || pair >= npairs || ts >= tile_count ||
       !pair_contact_world_enabled(dims, world)) return;
   int slot = (world * npairs + pair) * capacity + ts;
-  if (seed_valid[slot] == 0 || seed_ctrl[slot] == 0) return;
+  if (seed_valid[slot] <= 0 || seed_ctrl[slot] == 0) return;
   if (((dims[9] & 1) != 0) && logical_to_packed[world * npairs + pair] < 0)
     return;
   SdfStagePairInput in;
   if (!sdf_stage_decode(geom_pos, geom_quat, geom_size, geom_type,
       pair_geoms, dims, logical_to_packed, stage_dims, tid, tile_count, in)) return;
+  if (!sdf_staged_storage_valid_013(in.canonical_type1,
+      in.canonical1, in.canonical2, dims[6], mesh_hull_info, resource_dims)) {
+    seed_valid[slot] = -1;
+    return;
+  }
   int state_base = slot * SDF_STAGE_STATE_WORDS;
   int iters = mesh_hull_info[in.canonical2 * 9 + 2];
   if (stage_dims[4] >= iters) return;
@@ -1188,7 +1279,8 @@ kernel void contact_sdf_descent_prepare(
     seed_ctrl[slot] = 0; return;
   }
   sdf_stage_prepare_step(stage_dims[3], A, B, T21, mesh_hull,
-                         seed_state, state_base, seed_ctrl, slot);
+                         seed_state, state_base, seed_ctrl, slot, sdf_malformed_024);
+  if (sdf_malformed_024) { seed_valid[slot] = -1; seed_ctrl[slot] = 0; return; }
 }
 
 kernel void contact_sdf_line_search(
@@ -1205,7 +1297,9 @@ kernel void contact_sdf_line_search(
     device float* seed_state [[buffer(10)]],
     device int* seed_ctrl [[buffer(11)]],
     device const int* stage_dims [[buffer(12)]],
+    device const int* resource_dims [[buffer(13)]],
     uint tid [[thread_position_in_grid]]) {
+  bool sdf_malformed_024 = false;
   int tile_count = stage_dims[0], npairs = dims[1], batch = dims[3];
   int capacity = max(stage_dims[2], 1), tile = max(tile_count, 1);
   int pw = int(tid) / tile, ts = int(tid) % tile;
@@ -1213,12 +1307,17 @@ kernel void contact_sdf_line_search(
   if (npairs <= 0 || world >= batch || pair >= npairs || ts >= tile_count ||
       !pair_contact_world_enabled(dims, world)) return;
   int slot = (world * npairs + pair) * capacity + ts;
-  if (seed_valid[slot] == 0 || seed_ctrl[slot] == 0) return;
+  if (seed_valid[slot] <= 0 || seed_ctrl[slot] == 0) return;
   if (((dims[9] & 1) != 0) && logical_to_packed[world * npairs + pair] < 0)
     return;
   SdfStagePairInput in;
   if (!sdf_stage_decode(geom_pos, geom_quat, geom_size, geom_type,
       pair_geoms, dims, logical_to_packed, stage_dims, tid, tile_count, in)) return;
+  if (!sdf_staged_storage_valid_013(in.canonical_type1,
+      in.canonical1, in.canonical2, dims[6], mesh_hull_info, resource_dims)) {
+    seed_valid[slot] = -1;
+    return;
+  }
   int state_base = slot * SDF_STAGE_STATE_WORDS;
   int iters = mesh_hull_info[in.canonical2 * 9 + 2];
   if (stage_dims[4] >= iters) return;
@@ -1229,7 +1328,8 @@ kernel void contact_sdf_line_search(
     seed_ctrl[slot] = 0; return;
   }
   sdf_stage_line_search(stage_dims[3], A, B, T21, mesh_hull,
-                        seed_state, state_base, seed_ctrl, slot);
+                        seed_state, state_base, seed_ctrl, slot, sdf_malformed_024);
+  if (sdf_malformed_024) { seed_valid[slot] = -1; seed_ctrl[slot] = 0; return; }
 }
 
 kernel void contact_sdf_publish_normal(
@@ -1245,7 +1345,9 @@ kernel void contact_sdf_publish_normal(
     device int* seed_valid [[buffer(9)]],
     device float* seed_state [[buffer(10)]],
     device const int* stage_dims [[buffer(11)]],
+    device const int* resource_dims [[buffer(12)]],
     uint tid [[thread_position_in_grid]]) {
+  bool sdf_malformed_024 = false;
   int tile_count = stage_dims[0], npairs = dims[1], batch = dims[3];
   int capacity = max(stage_dims[2], 1), tile = max(tile_count, 1);
   int pw = int(tid) / tile, ts = int(tid) % tile;
@@ -1253,7 +1355,7 @@ kernel void contact_sdf_publish_normal(
   if (npairs <= 0 || world >= batch || pair >= npairs || ts >= tile_count ||
       !pair_contact_world_enabled(dims, world)) return;
   int slot = (world * npairs + pair) * capacity + ts;
-  if (seed_valid[slot] == 0) return;
+  if (seed_valid[slot] <= 0) return;
   if (((dims[9] & 1) != 0) && logical_to_packed[world * npairs + pair] < 0) {
     seed_valid[slot] = 0; return;
   }
@@ -1265,6 +1367,11 @@ kernel void contact_sdf_publish_normal(
       pair_geoms, dims, logical_to_packed, stage_dims, tid, tile_count, in)) {
     seed_valid[slot] = 0; return;
   }
+  if (!sdf_staged_storage_valid_013(in.canonical_type1,
+      in.canonical1, in.canonical2, dims[6], mesh_hull_info, resource_dims)) {
+    seed_valid[slot] = -1;
+    return;
+  }
   int state_base = slot * SDF_STAGE_STATE_WORDS;
   SdfSide A, B; SdfTransformWide T21;
   if (!sdf_stage_load_sides_transform(in.canonical_type1, in.size1,
@@ -1273,7 +1380,8 @@ kernel void contact_sdf_publish_normal(
     seed_valid[slot] = 0; return;
   }
   SdfPointPair x = sdf_stage_load_point(seed_state, state_base + SDF_STAGE_X);
-  SdfVectorPair grad = sdf_obj_pair_grad(1, A, B, T21, mesh_hull, x);
+  SdfVectorPair grad = sdf_obj_pair_grad(1, A, B, T21, mesh_hull, x, sdf_malformed_024);
+  if (sdf_malformed_024) { seed_valid[slot] = -1; return; }
   SdfWide gl = sw_sqrt(sdf_vector_dot_wide(grad, grad));
   if (sw_sign(sw_sub(gl, sw_source_minval())) < 0) {
     seed_valid[slot] = 0; return;
@@ -1293,6 +1401,11 @@ kernel void contact_sdf_publish_contact(
     device const int* seed_valid [[buffer(7)]],
     device float* seed_state [[buffer(8)]],
     device const int* stage_dims [[buffer(9)]],
+    device const float* geom_pos_low [[buffer(10)]],
+    device const float* geom_pos_tail [[buffer(11)]],
+    device const float* geom_xmat [[buffer(12)]],
+    device const float* geom_xmat_low [[buffer(13)]],
+    device const float* geom_xmat_tail [[buffer(14)]],
     uint tid [[thread_position_in_grid]]) {
   int tile_count = stage_dims[0], npairs = dims[1], batch = dims[3];
   int capacity = max(stage_dims[2], 1), tile = max(tile_count, 1);
@@ -1301,22 +1414,34 @@ kernel void contact_sdf_publish_contact(
   if (npairs <= 0 || world >= batch || pair >= npairs || ts >= tile_count ||
       !pair_contact_world_enabled(dims, world)) return;
   int slot = (world * npairs + pair) * capacity + ts;
-  if (seed_valid[slot] == 0) return;
+  if (seed_valid[slot] <= 0) return;
   if (((dims[9] & 1) != 0) && logical_to_packed[world * npairs + pair] < 0)
     return;
   int ga = pair_geoms[pair * 2], gb = pair_geoms[pair * 2 + 1];
   int ta = geom_type[ga], tb = geom_type[gb], swapped = ta > tb;
   int canonical_sdf = swapped ? ga : gb;
   int go = world * dims[6];
-  float3 p2 = float3(geom_pos[(go + canonical_sdf) * 3],
-      geom_pos[(go + canonical_sdf) * 3 + 1],
-      geom_pos[(go + canonical_sdf) * 3 + 2]);
-  float4 q2 = float4(geom_quat[(go + canonical_sdf) * 4],
-      geom_quat[(go + canonical_sdf) * 4 + 1],
-      geom_quat[(go + canonical_sdf) * 4 + 2],
-      geom_quat[(go + canonical_sdf) * 4 + 3]);
+  // Match the pinned publication pose, as seed initialization already does:
+  // derive the quaternion from the existing FK matrix words and retain the
+  // existing position words. No search state or persistent layout changes.
+  SdfWide matrix[9];
+  for (int k = 0; k < 9; ++k) {
+    int index = (go + canonical_sdf) * 9 + k;
+    matrix[k] = {geom_xmat[index], geom_xmat_low[index], geom_xmat_tail[index]};
+  }
+  SdfWide qw, qx, qy, qz;
+  sdf_quat_from_mat_wide(matrix[0], matrix[1], matrix[2],
+      matrix[3], matrix[4], matrix[5], matrix[6], matrix[7], matrix[8],
+      qw, qx, qy, qz);
+  SdfTransformWide world_transform;
+  world_transform.rotation = sdf_quat_matrix_wide_qw(qw, qx, qy, qz);
+  for (int k = 0; k < 3; ++k) {
+    int index = (go + canonical_sdf) * 3 + k;
+    world_transform.translation[k] = {
+        geom_pos[index], geom_pos_low[index], geom_pos_tail[index]};
+  }
   int state_base = slot * SDF_STAGE_STATE_WORDS;
-  sdf_stage_publish(swapped, p2, q2,
+  sdf_stage_publish(swapped, world_transform,
       sdf_stage_load_vector(seed_state, state_base + SDF_STAGE_NORMAL),
       sdf_stage_load_wide(seed_state, state_base + SDF_STAGE_DIST),
       seed_state, state_base, seed_records, slot);
@@ -1365,6 +1490,12 @@ kernel void contact_finalize_sdf(
   }
   for (int i=0;i<tile_count;i++) {
     int local=(world*npairs+pair_idx)*capacity+i;
+    if (seed_valid[local]<0) {
+      // Reuse the existing pair-count/status failure channel. Never consume
+      // a stale record for an invalid producer seed.
+      contact_count[count_index]=-1;
+      return;
+    }
     if (seed_valid[local]==0) continue;
     int inbase=local*37;
     SdfPointPair x={
@@ -1409,6 +1540,7 @@ kernel void contact_produce_mesh_sdf(
     device const float* geom_xmat [[buffer(14)]],
     device const float* geom_xmat_low [[buffer(15)]],
     device const float* geom_xmat_tail [[buffer(16)]],
+    device const int* resource_dims [[buffer(17)]],
     uint tid [[thread_position_in_grid]]) {
   int npairs=dims[1], ncontacts_max=dims[2], batch=dims[3];
   int world=int(tid)/max(npairs,1), pair_idx=int(tid)%max(npairs,1);
@@ -1425,6 +1557,11 @@ kernel void contact_produce_mesh_sdf(
   int offset=dims[offsets_base+pair_idx];
   int max_con=min(50,dims[offsets_base+pair_idx+1]-offset);
   if (max_con<=0) return;
+  int mesh=ta==7?a:b, sdf=ta==8?a:b, nverts=0;
+  if (!mesh_sdf_storage_013(mesh,sdf,dims[6],mesh_hull_info,resource_dims,nverts)) {
+    contact_count[count_index]=-1;
+    return;
+  }
   int go=world*dims[6];
   float3 pa=float3(geom_pos[(go+a)*3],geom_pos[(go+a)*3+1],geom_pos[(go+a)*3+2]);
   float3 pb=float3(geom_pos[(go+b)*3],geom_pos[(go+b)*3+1],geom_pos[(go+b)*3+2]);
@@ -1439,8 +1576,8 @@ kernel void contact_produce_mesh_sdf(
       max_con,record_base,contact_records,(world*npairs+pair_idx)*50,
       candidate_scratch,
       mesh_hull,mesh_hull_info,geom_pos,geom_pos_low,geom_pos_tail,
-      geom_xmat,geom_xmat_low,geom_xmat_tail,go);
-  contact_count[count_index]=clamp(ncon,0,max_con);
+      geom_xmat,geom_xmat_low,geom_xmat_tail,go,nverts);
+  contact_count[count_index]=ncon<0 ? -1 : clamp(ncon,0,max_con);
 }
 
 kernel void contact_normal(
@@ -2318,6 +2455,10 @@ inline float primal_source_float_round(FlexDD value, float subtract) {
   if ((as_type<uint>(lead)&0x7fffffffu)==0u) lead=value.lo;
   if ((as_type<uint>(lead)&0x7fffffffu)==0u) lead=value.tail;
   if ((as_type<uint>(lead)&0x7fffffffu)==0u || !isfinite(lead)) return lead;
+  float exact_words[4]={value.hi,value.lo,value.tail,
+      as_type<float>(as_type<uint>(subtract)^0x80000000u)};
+  float exact;
+  if(mfe_round32(exact_words,4,exact))return exact;
   int shift=20-flex_float_exponent(lead);
   FlexDD scaled=flex_dd_scalbn(value,shift);
   thread float work[32],scratch[32];int count=0;
@@ -4498,6 +4639,20 @@ inline bool primal_hessian_solve_elliptic_legacy(device const float* mass,
   return false;
 }
 
+// Normalize a subnormal storage word without arithmetic on that word.
+// Ordinary inputs retain the original division. The existing IEEE-bit
+// power-of-two helper lifts the subnormal into the normal range before
+// division by the scale mantissa. The caller still rejects a normalized
+// component that is subnormal or vanishes; no acceptance floor is added.
+inline float primal_rhs_normalize_word(float value, float scale) {
+  if (!primal_float_is_subnormal(value)) return value / scale;
+  uint scale_bits = as_type<uint>(scale);
+  int exponent = int((scale_bits >> 23) & 0xffu) - 127;
+  float mantissa = as_type<float>((scale_bits & 0x007fffffu) | 0x3f800000u);
+  float lifted = primal_float_scale_pow2_rne(value, -exponent);
+  return lifted / mantissa;
+}
+
 inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
     device const float* L, bool sparse_mass,
     device const float* debug, device float* pair_tail,
@@ -4529,6 +4684,7 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
 
   int active_dof_count = 0;
   float rhs_scale = 0.0f;
+  bool has_subnormal_rhs = false;
   for (int dof = 0; dof < nv; ++dof) {
     solution[dof] = solution_low[dof] = 0.0f;
     bool active = solver_dof_awake(dims, awake_tree, dof)
@@ -4538,19 +4694,24 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
         primal_hessian_trace_failure(trace_out, 111, rhs[dof], rhs_low[dof]);
         return false;
       }
-      if (primal_float_is_subnormal(rhs[dof])
-          || primal_float_is_subnormal(rhs_low[dof])) {
-        primal_hessian_trace_failure(trace_out, 112, rhs[dof], rhs_low[dof]);
-        return false;
-      }
+      has_subnormal_rhs = has_subnormal_rhs
+          || primal_float_is_subnormal(rhs[dof])
+          || primal_float_is_subnormal(rhs_low[dof]);
       rhs_scale = max(rhs_scale, max(abs(rhs[dof]), abs(rhs_low[dof])));
     }
     active_dof_count += active ? 1 : 0;
   }
-  if (active_dof_count == 0 || rhs_scale == 0.0f) return true;
-  // Do not attempt to normalize subnormal values: the MSL execution mode may
-  // flush them to zero. Failing this nonrepresentable system is safer than
-  // certifying a zero RHS and silently skipping its Newton direction.
+  if (active_dof_count == 0) return true;
+  if (rhs_scale == 0.0f) {
+    // max/abs may flush an all-subnormal vector. It is not a zero equation.
+    if (has_subnormal_rhs) {
+      primal_hessian_trace_failure(trace_out, 112, rhs_scale, 0.0f);
+      return false;
+    }
+    return true;
+  }
+  // A normal common scale can lift subnormal words into normal coordinates.
+  // An all-subnormal common scale remains outside this solver's domain.
   if (!isfinite(rhs_scale) || rhs_scale < 1.17549435e-38f) {
     primal_hessian_trace_failure(trace_out, 113, rhs_scale,
         1.17549435e-38f);
@@ -4559,10 +4720,10 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
   for (int dof = 0; dof < nv; ++dof) {
     bool active = solver_dof_awake(dims, awake_tree, dof)
         && (!partitioned || dof_island[dof] == island);
-    float normalized_hi = active ? rhs[dof] / rhs_scale : 0.0f;
-    float normalized_low = active ? rhs_low[dof] / rhs_scale : 0.0f;
-    if (active && ((rhs[dof] != 0.0f && normalized_hi == 0.0f)
-        || (rhs_low[dof] != 0.0f && normalized_low == 0.0f)
+    float normalized_hi = active ? primal_rhs_normalize_word(rhs[dof], rhs_scale) : 0.0f;
+    float normalized_low = active ? primal_rhs_normalize_word(rhs_low[dof], rhs_scale) : 0.0f;
+    if (active && ((primal_float_bits_nonzero(rhs[dof]) && !primal_float_bits_nonzero(normalized_hi))
+        || (primal_float_bits_nonzero(rhs_low[dof]) && !primal_float_bits_nonzero(normalized_low))
         || primal_float_is_subnormal(normalized_hi)
         || primal_float_is_subnormal(normalized_low))) {
       primal_hessian_trace_failure(trace_out, 114, normalized_hi,
@@ -4767,7 +4928,7 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
           continue;
         }
         PrimalFloatPair r = primal_pair_add(
-            {rhs[dof] / rhs_scale, rhs_low[dof] / rhs_scale},
+            {primal_rhs_normalize_word(rhs[dof], rhs_scale), primal_rhs_normalize_word(rhs_low[dof], rhs_scale)},
             {-product[dof], -product_low[dof]});
         residual[dof] = r.hi;
         residual_low[dof] = r.lo;
@@ -4806,8 +4967,8 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
         if (!solver_dof_awake(dims, awake_tree, dof)
             || (partitioned && dof_island[dof] != island)) continue;
         float residual_magnitude = abs(residual[dof]) + abs(residual_low[dof]);
-        float operator_magnitude = abs(rhs[dof] / rhs_scale)
-            + abs(rhs_low[dof] / rhs_scale) + inner_residual[dof];
+        float operator_magnitude = abs(primal_rhs_normalize_word(rhs[dof], rhs_scale))
+            + abs(primal_rhs_normalize_word(rhs_low[dof], rhs_scale)) + inner_residual[dof];
         float component_bound = component_residual_limit
             + pair_roundoff * operator_magnitude + pair_underflow_floor;
         if (!isfinite(operator_magnitude) || !isfinite(component_bound)
@@ -4941,8 +5102,13 @@ inline bool primal_hessian_solve_elliptic(device const float* mass,
     if (!use) continue;
     ++active;
     float hi = rhs[dof], lo = rhs_low[dof];
-    if (hi != 0.0f || lo != 0.0f) rhs_all_active_zero = false;
-    if (!isfinite(hi) || !isfinite(lo)) canonical = false;
+    // Arithmetic comparisons may flush subnormal storage words to zero.
+    // A nonzero represented word must not select the legacy zero-RHS path.
+    if (primal_float_bits_nonzero(hi) || primal_float_bits_nonzero(lo))
+      rhs_all_active_zero = false;
+    if (!isfinite(hi) || !isfinite(lo)
+        || primal_float_is_subnormal(hi) || primal_float_is_subnormal(lo))
+      canonical = false;
     PrimalFloatPair represented = primal_pair_add({hi, 0.0f}, {lo, 0.0f});
     if (represented.hi != hi || represented.lo != lo) canonical = false;
     component_scale = max(component_scale, abs(hi) + abs(lo));
@@ -8304,7 +8470,11 @@ kernel void solve_coupled_constraints(
       out_acc[batch * nv + qb + i] = 0.0f;
     }
   }
-  if (incoming_status != 0) return;
+  if (incoming_status != 0) {
+    cc_clear_rejected_world_forces(out_contact_force, workspace_debug,
+                                   dims, int(world));
+    return;
+  }
   if (!assembly_only_stage) out_status[world] = 0;
   if (!reuse_rows_stage && workspace_debug && nr > 0) {
     device float* dbg = workspace_debug + world * max(dims[21], nr * nr + 7 * nr);
@@ -10721,7 +10891,11 @@ kernel void solve_coupled_constraints_block(
       out_acc[batch * nv + qb + i] = 0.0f;
     }
   }
-  if (incoming_status != 0) return;
+  if (incoming_status != 0) {
+    cc_clear_rejected_world_forces(out_contact_force, workspace_debug,
+                                   dims, int(world));
+    return;
+  }
   if (!assembly_only_stage) out_status[world] = 0;
 
   if (nv == 0) return;
@@ -11510,7 +11684,12 @@ kernel void solve_coupled_constraints_block(
     device float* qacc_smooth_low = high_low_scratch + 7 * max(nv, 1);
     for (int i = 0; i < nv; ++i)
       qacc_smooth_low[i] = out_acc[batch * nv + qb + i];
-    for (int row = 0; row < nr; ++row) primal_lambda[row] = 0.0f;
+    // Both words belong to this solve. Each active island overwrites its
+    // own residuals; rows with no current island must not retain an old LOW.
+    for (int row = 0; row < nr; ++row) {
+      primal_lambda[row] = 0.0f;
+      pgs_lambda_low[row] = 0.0f;
+    }
     // out_acc is mutated after each island, so retain one immutable
     // qacc_smooth baseline in the not-yet-written generalized-force output.
     for (int i = 0; i < nv; ++i) out_force[qb + i] = out_acc[qb + i];

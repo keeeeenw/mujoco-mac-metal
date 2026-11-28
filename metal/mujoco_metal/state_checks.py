@@ -36,7 +36,7 @@ def _bad_values(values, active=None, *, torch):
   return present, index
 
 
-def _record_warning(sim, warning, bad_world, bad_index):
+def _record_warning(sim, warning, bad_world, bad_index, *, _original013_created=None):
   state = sim.state
   torch = state._torch
   auto_reset = not bool(
@@ -48,7 +48,7 @@ def _record_warning(sim, warning, bad_world, bad_index):
           bad_world,
           forward_acc=(warning == int(mujoco.mjtWarning.mjWARN_BADQACC)),
           warning_commit=lambda: state.record_warning_rows(
-              bad_world, bad_index, warning, autoreset=True))
+              bad_world, bad_index, warning, autoreset=True), **({} if _original013_created is None else {'_original013_created': _original013_created}))
     else:
       state.record_warning_rows(
           bad_world, bad_index, warning, autoreset=False)
@@ -91,7 +91,7 @@ def _record_warning(sim, warning, bad_world, bad_index):
     sim._reset_from_check(
         bad_world,
         forward_acc=(warning == int(mujoco.mjtWarning.mjWARN_BADQACC)),
-        warning_commit=commit_warning_after_reset)
+        warning_commit=commit_warning_after_reset, **({} if _original013_created is None else {'_original013_created': _original013_created}))
   else:
     # Without AUTORESET MuJoCo records both the generic warning and the
     # explicit bad-state warning.
@@ -107,22 +107,22 @@ def _record_warning(sim, warning, bad_world, bad_index):
   }
 
 
-def mj_checkPos(sim):
+def mj_checkPos(sim, *, _original013_created=None):
   """Check qpos, record the first bad index, and apply source AUTORESET."""
   bad, index = _bad_values(sim.state._qpos, torch=sim.state._torch)
   return _record_warning(
-      sim, int(mujoco.mjtWarning.mjWARN_BADQPOS), bad, index)
+      sim, int(mujoco.mjtWarning.mjWARN_BADQPOS), bad, index, **({} if _original013_created is None else {'_original013_created': _original013_created}))
 
 
-def mj_checkVel(sim):
+def mj_checkVel(sim, *, _original013_created=None):
   """Check qvel, filtering to awake DOFs when MuJoCo sleep is active."""
   active = _awake_dof_mask(sim)
   bad, index = _bad_values(sim.state._qvel, active, torch=sim.state._torch)
   return _record_warning(
-      sim, int(mujoco.mjtWarning.mjWARN_BADQVEL), bad, index)
+      sim, int(mujoco.mjtWarning.mjWARN_BADQVEL), bad, index, **({} if _original013_created is None else {'_original013_created': _original013_created}))
 
 
-def mj_checkAcc(sim, *, qacc=None):
+def mj_checkAcc(sim, *, qacc=None, _original013_created=None):
   """Check qacc and source-reset/forward bad worlds when enabled."""
   active = _awake_dof_mask(sim)
   torch = sim.state._torch
@@ -135,4 +135,4 @@ def mj_checkAcc(sim, *, qacc=None):
     raise ValueError("qacc must be contiguous float32 on the state device")
   bad, index = _bad_values(values, active, torch=torch)
   return _record_warning(
-      sim, int(mujoco.mjtWarning.mjWARN_BADQACC), bad, index)
+      sim, int(mujoco.mjtWarning.mjWARN_BADQACC), bad, index, **({} if _original013_created is None else {'_original013_created': _original013_created}))

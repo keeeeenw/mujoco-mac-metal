@@ -105,6 +105,7 @@ class BundledPluginModel:
   sdf_geom_aabb: np.ndarray
 
   def __post_init__(self):
+    _validate_bundled_integer_metadata(self)
     for name, dtype in (
         ("body_plugin", np.int32), ("geom_plugin", np.int32),
         ("sensor_plugin", np.int32), ("actuator_plugin", np.int32),
@@ -152,6 +153,7 @@ class BundledPluginModel:
         "geom_sdf_aabb", "sdf_geom_attributes", "sdf_geom_attributes_low",
         "sdf_geom_attributes_tail", "sdf_geom_aabb")):
       raise BundledPluginError("lowered plugin floating-point metadata must be finite")
+    _validate_bundled_descriptor_consistency(self)
 
   def instance(self, instance_id: int) -> BundledPluginInstance:
     if instance_id < 0 or instance_id >= len(self.instances):
@@ -431,3 +433,100 @@ def lower_bundled_plugins(model) -> BundledPluginModel:
       np.asarray(sdf_attrs_tail, dtype=np.float32).reshape(-1, 5),
       np.asarray(sdf_aabbs, dtype=np.float32).reshape(-1, 6),
   )
+
+
+def _validate_bundled_integer_metadata(descriptor):
+  """Reject lossy index conversion before immutable int32 storage is made."""
+  for name in ("body_plugin", "geom_plugin", "sensor_plugin", "actuator_plugin",
+               "instance_kind", "geom_plugin_instance", "sdf_geom_id",
+               "sdf_geom_instance"):
+    values = np.asarray(getattr(descriptor, name))
+    if values.ndim != 1:
+      raise BundledPluginError(f"lowered field {name} must be one-dimensional")
+    if values.size and (values.dtype.kind not in "iu" or
+                        np.any(values < -(1 << 31)) or
+                        np.any(values > (1 << 31) - 1)):
+      raise BundledPluginError(f"lowered field {name} must contain int32 indices")
+
+
+def _validate_bundled_descriptor_consistency(descriptor):
+  """Validate a public descriptor against the same model-time lowering ABI.
+
+  Device fault/status handling remains independent. This check neither runs
+  physics callbacks nor changes any device input produced by valid lowering.
+  """
+  instances = tuple(descriptor.instances)
+  expected_kind = []
+  canonical_attributes = []
+  frozen_instances = []
+  for index, instance in enumerate(instances):
+    if not isinstance(instance, BundledPluginInstance):
+      raise BundledPluginError("lowered instances must be BundledPluginInstance values")
+    if (isinstance(instance.instance_id, (bool, np.bool_)) or
+        not isinstance(instance.instance_id, (int, np.integer)) or
+        int(instance.instance_id) != index):
+      raise BundledPluginError("lowered plugin instance IDs must follow table order")
+    if (isinstance(instance.slot, (bool, np.bool_)) or
+        not isinstance(instance.slot, (int, np.integer)) or
+        not 0 <= int(instance.slot) <= (1 << 31) - 1):
+      raise BundledPluginError("lowered plugin registry slot is invalid")
+    name, keys = _plugin_registration(int(instance.slot))
+    if instance.name != name or tuple(instance.attribute_names) != keys:
+      raise BundledPluginError("lowered plugin name/attribute ABI differs from its registry slot")
+    raw = tuple(instance.raw_attributes)
+    if len(raw) != len(keys) or any(not isinstance(value, str) or "\0" in value for value in raw):
+      raise BundledPluginError("lowered plugin packed attribute fields are invalid")
+    raw_values, config = _parse_config(name, keys,
+        b"".join(value.encode("utf-8") + b"\0" for value in raw))
+    if dict(instance.config) != dict(config):
+      raise BundledPluginError("lowered plugin config differs from its packed attributes")
+    kind = _SDF_KIND.get(name, 0)
+    expected_kind.append(kind)
+    if kind:
+      attributes = _sdf_attribute_pair(name, config)
+    else:
+      attributes = tuple(np.zeros(5, dtype=np.float32) for _ in range(3))
+    canonical_attributes.append(attributes)
+    frozen_instances.append(BundledPluginInstance(
+        index, int(instance.slot), name, keys, raw_values, config))
+  kinds = np.asarray(expected_kind, dtype=np.int32)
+  if not np.array_equal(descriptor.instance_kind, kinds):
+    raise BundledPluginError("lowered plugin kinds differ from registered provider names")
+  # Compare words rather than numerical equality so signed zero and all tails
+  # retain the exact original model-time representation.
+  for part, field in enumerate(("plugin_attributes", "plugin_attributes_low",
+                                "plugin_attributes_tail")):
+    expected = np.asarray([row[part] for row in canonical_attributes],
+                          dtype=np.float32).reshape(-1, 5)
+    if getattr(descriptor, field).tobytes() != expected.tobytes():
+      raise BundledPluginError(f"lowered field {field} differs from parsed provider config")
+  for field in ("body_plugin", "sensor_plugin", "actuator_plugin"):
+    if any(kinds[int(value)] != 0 for value in getattr(descriptor, field) if value >= 0):
+      raise BundledPluginError("SDF plugin instances may only attach to SDF geoms")
+  if not np.array_equal(descriptor.geom_plugin_instance, descriptor.geom_plugin):
+    raise BundledPluginError("lowered geometry plugin maps disagree")
+  ids = np.flatnonzero(descriptor.geom_plugin >= 0).astype(np.int32)
+  if not np.array_equal(descriptor.sdf_geom_id, ids):
+    raise BundledPluginError("lowered SDF geometry IDs differ from the geometry plugin map")
+  mapped = descriptor.geom_plugin[ids]
+  if not np.array_equal(descriptor.sdf_geom_instance, mapped):
+    raise BundledPluginError("lowered SDF geometry instance IDs disagree")
+  if any(kinds[int(value)] == 0 for value in mapped):
+    raise BundledPluginError("lowered geometry is attached to a non-SDF plugin")
+  for geometry_field, instance_field in (
+      ("sdf_geom_attributes", "plugin_attributes"),
+      ("sdf_geom_attributes_low", "plugin_attributes_low"),
+      ("sdf_geom_attributes_tail", "plugin_attributes_tail")):
+    if getattr(descriptor, geometry_field).tobytes() != getattr(descriptor, instance_field)[mapped].tobytes():
+      raise BundledPluginError(f"lowered field {geometry_field} differs from its provider")
+  aabbs = np.asarray([_sdf_aabb(instances[int(value)].name,
+                              descriptor.plugin_attributes[int(value)])
+                      for value in mapped], dtype=np.float32).reshape(-1, 6)
+  if descriptor.sdf_geom_aabb.tobytes() != aabbs.tobytes():
+    raise BundledPluginError("lowered SDF geometry bounds differ from its provider")
+  geom_aabbs = np.zeros_like(descriptor.geom_sdf_aabb)
+  geom_aabbs[ids] = aabbs
+  if descriptor.geom_sdf_aabb.tobytes() != geom_aabbs.tobytes():
+    raise BundledPluginError("lowered geometry bounds differ from its SDF rows")
+  # A caller's mutable list/config mapping cannot modify the admitted snapshot.
+  object.__setattr__(descriptor, "instances", tuple(frozen_instances))

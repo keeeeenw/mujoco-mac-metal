@@ -72,6 +72,7 @@ def _evaluate_stage(sim, record, stage, mask):
   raw = sim._raw_sensordata
   if stage == int(mujoco.mjtStage.mjSTAGE_ACC) and sim._has_contact_sensors:
     raw = program.run_contact_device(poses, sim._contact_views(), out=raw, world_mask=mask)
+    sim._merge_tactile_sensor_status(program)
   if stage == int(mujoco.mjtStage.mjSTAGE_POS):
     hull, info = program._sp_hull.reshape(-1), program._sp_hull_info.reshape(-1)
     if sim._has_ray_sensors:

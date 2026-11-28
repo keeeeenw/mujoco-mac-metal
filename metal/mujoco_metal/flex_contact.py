@@ -2480,12 +2480,12 @@ class FlexContactProgram:
     if not d.slot_count or not d.nv:
       self._geom_contact_spatial_jacobian.zero_()
       return self._geom_contact_spatial_jacobian
-      self._shader.flex_geom_contact_spatial_jacobians(
-        self._geom_root, self._geom_dof_mask, pos.reshape(-1), root_com.reshape(-1),
-        cdof.reshape(-1),
-        self._sync_world_mask_dims(self._geom_spatial_dims, 4),
-        self._geom_contact_spatial_jacobian.reshape(-1),
-        threads=(self.batch_size*d.slot_count*d.nv,), group_size=(128,))
+    self._shader.flex_geom_contact_spatial_jacobians(
+      self._geom_root, self._geom_dof_mask, pos.reshape(-1), root_com.reshape(-1),
+      cdof.reshape(-1),
+      self._sync_world_mask_dims(self._geom_spatial_dims, 4),
+      self._geom_contact_spatial_jacobian.reshape(-1),
+      threads=(self.batch_size*d.slot_count*d.nv,), group_size=(128,))
     return self._geom_contact_spatial_jacobian
 
   def run_source_contact_spatial_jacobians(self, contact_result, cdof,

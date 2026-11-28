@@ -219,13 +219,24 @@ class MetalPluginSDFQuery:
       attrs_low = np.zeros((1, 5), dtype=np.float32)
     else:
       kinds = descriptor.instance_kind
-      attrs = descriptor.plugin_attributes
-      attrs_low = descriptor.plugin_attributes_low
+      # Two existing F32 backings transport all 64 IEEE parameter bits.
+      # These are data words, decoded on-device into the existing 53-bit carrier.
+      parameters = (descriptor.plugin_attributes.astype(np.float64)
+                    + descriptor.plugin_attributes_low.astype(np.float64))
+      parameters = parameters + descriptor.plugin_attributes_tail.astype(np.float64)
+      negative_zero = ((descriptor.plugin_attributes == 0)
+                       & (descriptor.plugin_attributes_low == 0)
+                       & (descriptor.plugin_attributes_tail == 0)
+                       & np.signbit(descriptor.plugin_attributes))
+      parameters = np.where(negative_zero, -0.0, parameters)
+      parameter_bits = np.ascontiguousarray(parameters).view(np.uint64)
+      attrs = np.ascontiguousarray((parameter_bits >> np.uint64(32)).astype(np.uint32)).view(np.float32)
+      attrs_low = np.ascontiguousarray((parameter_bits & np.uint64(0xffffffff)).astype(np.uint32)).view(np.float32)
     if len(kinds) > (1 << 31) - 1:
       raise ValueError("plugin instance table exceeds signed int32 indexing")
     self._nplugin = nplugin
     self._library = torch.mps.compile_shader(_SHADER.read_text())
-    self._kernel = self._library.query_bundled_plugin_sdf
+    self._kernel = self._library.query_bundled_plugin_sdf_ieee_full_values
     self._instance_kind = torch.as_tensor(np.array(kinds, copy=True),
                                           dtype=torch.int32, device=self._device)
     self._attributes = torch.as_tensor(np.array(attrs, copy=True),

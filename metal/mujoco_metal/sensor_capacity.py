@@ -63,16 +63,31 @@ def sensor_owned_workspace_sizes(model, batch_size, limits=None):
     sizes['sp_hull_info']=9
   from mujoco_metal.ray_queries import site_ray_workspace_sizes
   sizes.update({'site_rays.'+n:c for n,c in site_ray_workspace_sizes(model).items()})
+  if np.any(np.asarray(model.sensor_type) == int(mujoco.mjtSensor.mjSENS_TACTILE)):
+    taxels = sum(int(model.mesh_vertnum[int(model.sensor_objid[i])])
+                 for i in range(nsen)
+                 if int(model.sensor_type[i]) == int(mujoco.mjtSensor.mjSENS_TACTILE))
+    failed_words = (b + 3) // 4
+    _check_i32_elements('sensor.tactile.dispatch', b * taxels)
+    _check_i32_elements('sensor.tactile.failed_bool_elements', 4 * failed_words)
+    sizes.update({'tactile.status': b, 'tactile.previous': b * ndata,
+                  'tactile.failed': failed_words})
   for name,count in sizes.items():
     _check_i32_elements('sensor.'+name,count)
   return sizes
+
+
+def sensor_inline_argument_peak_bytes(model):
+  """Typed by-value argument payload; no persistent device tensor is owned."""
+  return 4 if np.any(np.asarray(model.sensor_type) ==
+                     int(mujoco.mjtSensor.mjSENS_TACTILE)) else 0
 
 
 def preflight_sensor_workspace(model, batch_size, limits=None):
   from mujoco_metal.capacity import CapacityLimits, CapacityOverflow
   sizes=sensor_owned_workspace_sizes(model,batch_size,limits)
   budget=(CapacityLimits() if limits is None else limits).memory_budget_bytes
-  requested=4*sum(sizes.values())
+  requested=4*sum(sizes.values())+sensor_inline_argument_peak_bytes(model)
   if requested>budget:
     raise CapacityOverflow(f'sensor workspace {requested} bytes exceeds budget {budget}')
   return sizes

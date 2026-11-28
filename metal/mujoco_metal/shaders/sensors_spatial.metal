@@ -50,6 +50,8 @@ kernel void evaluate_tactile(
     device float* output [[buffer(16)]],
     device const int* dims [[buffer(17)]],
     device const int* sensor_awake [[buffer(18)]],
+    device atomic_int* tactile_status [[buffer(19)]],
+    constant int& tactile_oct_words [[buffer(20)]],
     uint thread_id [[thread_position_in_grid]]) {
   int nt=dims[5];
   if (nt<=0 || thread_id>=uint(dims[0]*nt)) return;
@@ -62,6 +64,7 @@ kernel void evaluate_tactile(
   if (sensor_id < 0 || sensor_id >= dims[7]
       || sensor_awake[1+w*dims[7]+sensor_id] == 0) return;
   float depth=0.0f, v1=0.0f, v2=0.0f;
+  bool sdf_malformed_026=false;
   float3 point=sp_r3(geom_pos,3*(w*ng+pad))
       +sp_qrot(sp_r4(geom_quat,4*(w*ng+pad)),sp_r3(frames,10*t));
   if (!dims[6]) {
@@ -87,7 +90,17 @@ kernel void evaluate_tactile(
       else if (type==7 || type==8) {
         int offset=oct_info[2*g], count=oct_info[2*g+1];
         if (offset<0 || count<=0) continue; // pinned needsdf mesh exclusion
-        dist=sdf_oct_dist(octree,offset,count,local);
+        if (count >= 16777216 || tactile_oct_words <= 0
+            || offset > tactile_oct_words
+            || count > (tactile_oct_words-offset)/50) {
+          atomic_fetch_or_explicit(tactile_status+w,1,memory_order_relaxed);
+          return;
+        }
+        dist=sdf_oct_dist(octree,offset,count,local,sdf_malformed_026);
+        if (sdf_malformed_026) {
+          atomic_fetch_or_explicit(tactile_status+w,1,memory_order_relaxed);
+          return;
+        }
       } else continue; // pinned geomDistance has no heightfield SDF
       if (!(dist<0.0f)) continue;
       depth=max(depth,-dist);

@@ -566,3 +566,67 @@ kernel void contact_produce_capsule_box_source(
   }
 }
 
+
+// General source PlaneSphere publication. Radius residuals occupy the two
+// unused Sphere dimension lanes in the coupled-only immutable upload ABI.
+// Pinned mjraw_PlaneSphere uses the plane matrix column, never a quaternion
+// reconstructed from its rounded head, and publishes a zero tangent seed.
+inline bool plane_sphere_source_finite(FlexDD x) {
+  return (as_type<uint>(x.hi)&0x7f800000u)!=0x7f800000u &&
+         (as_type<uint>(x.lo)&0x7f800000u)!=0x7f800000u &&
+         (as_type<uint>(x.tail)&0x7f800000u)!=0x7f800000u;
+}
+inline int contact_plane_sphere_source(
+    device const float* pos, device const float* pos_low,
+    device const float* pos_tail, device const float* matrix,
+    device const float* matrix_low, device const float* matrix_tail,
+    device const float* dimensions, device const float* margins,
+    device float* records, int world, int pair, int a, int b,
+    int ta, int ngeom, int npairs, int ncontacts, int offset) {
+  bool swapped=ta==2;
+  int plane=swapped?b:a, sphere=swapped?a:b, go=world*ngeom;
+  CBNum pa[3],pb[3],normal[3],diff[3];
+  for(int i=0;i<3;i++) {
+    int p=3*(go+plane)+i,s=3*(go+sphere)+i,m=9*(go+plane)+3*i+2;
+    FlexDD pvalue={pos[p],pos_low[p],pos_tail[p]};
+    FlexDD svalue={pos[s],pos_low[s],pos_tail[s]};
+    FlexDD nvalue={matrix[m],matrix_low[m],matrix_tail[m]};
+    if(!plane_sphere_source_finite(pvalue) ||
+       !plane_sphere_source_finite(svalue) ||
+       !plane_sphere_source_finite(nvalue))return -1;
+    pa[i]=CBNum(pvalue);pb[i]=CBNum(svalue);normal[i]=CBNum(nvalue);
+  }
+  CBNum radius(FlexDD{dimensions[3*sphere],dimensions[3*sphere+1],
+                       dimensions[3*sphere+2]});
+  CBNum margin(FlexDD{margins[pair],margins[npairs+pair],margins[2*npairs+pair]});
+  if(!plane_sphere_source_finite(radius.words) ||
+     !plane_sphere_source_finite(margin.words) || radius<CBNum(0))return -1;
+  cb_sub3(diff,pb,pa);
+  CBNum cdist=cb_dot3(diff,normal);
+  if(!plane_sphere_source_finite(cdist.words))return -1;
+  if(cdist>margin+radius)return 0;
+  CBNum dist=cdist-radius;
+  CBNum delta[3],point[3];
+  cb_scl3(delta,normal,-dist/CBNum(2)-radius);
+  cb_add3(point,pb,delta);
+  if(!plane_sphere_source_finite(dist.words))return -1;
+  for(int i=0;i<3;i++)if(!plane_sphere_source_finite(point[i].words))return -1;
+  ContactGeom c;
+  c.dist=dist.words.hi;
+  c.pos=float3(point[0].words.hi,point[1].words.hi,point[2].words.hi);
+  c.normal=float3(normal[0].words.hi,normal[1].words.hi,normal[2].words.hi);
+  c.t1=float3(0);make_frame(c.normal,c.t1,c.t2);
+  float sign=swapped?-1.0f:1.0f;
+  if(swapped){c.normal=-c.normal;c.t1=-c.t1;c.t2=cross(c.normal,c.t1);}
+  int record=world*ncontacts+offset;
+  contact_cache_store(records,record,c);
+  int base=record*37;
+  records[base+9]=dist.words.lo;records[base+10]=dist.words.tail;
+  for(int i=0;i<3;i++) {
+    records[base+25+i]=point[i].words.lo;
+    records[base+31+i]=point[i].words.tail;
+    records[base+28+i]=sign*normal[i].words.lo;
+    records[base+34+i]=sign*normal[i].words.tail;
+  }
+  return 1;
+}

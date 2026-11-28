@@ -172,13 +172,36 @@ inline float sjvalue(SdfJet a) { return (a.v + a.e) + a.tail; }
 inline int sjcompare(SdfJet a, SdfJet b) {
   return sw_sign(sw_sub(sjwide_value(a), sjwide_value(b)));
 }
-inline int sjfloor_value(SdfJet a) {
-  float f=floor(a.v);
-  if (a.v==f && sw_sign(sw_add(sw(a.e),sw(a.tail)))<0) return int(f)-1;
-  return int(f);
+inline float sjfloor_component(float value) {
+  uint bits=as_type<uint>(value),magnitude=bits&0x7fffffffu;
+  // MPS floating comparisons/arithmetic can treat a subnormal as zero.
+  // Every nonzero subnormal is strictly between -1 and 1 in source math.
+  if (magnitude!=0u && magnitude<0x00800000u)
+    return (bits&0x80000000u)!=0u ? -1.0f : 0.0f;
+  return floor(value);
+}
+inline SdfWide sjfloor_value(SdfJet a) {
+  uint nonzero=(as_type<uint>(a.v)|as_type<uint>(a.e)|
+                as_type<uint>(a.tail))&0x7fffffffu;
+  // Preserve source signed zero before ordinary wide addition normalizes it.
+  if (nonzero==0u) return SdfWide{a.v,a.e,a.tail};
+  SdfWide v=sjwide_value(a);
+  if (!isfinite(v.hi) || !isfinite(v.mid) || !isfinite(v.lo)) return v;
+  // Source floor returns a floating value. Keep its integer result in the
+  // existing source53 carrier; neither leading-word truncation nor int32
+  // conversion represents floor of the complete three-word value.
+  SdfWide candidate=sw_add(sw_add(sw(sjfloor_component(v.hi)),sw(sjfloor_component(v.mid))),
+                          sw(sjfloor_component(v.lo)));
+  // The three discarded component fractions sum to [0,3). Comparing the
+  // original value to integer thresholds avoids rounding 1-tiny to 1.
+  SdfWide two=sw_add(candidate,sw(2.0f));
+  if (sw_sign(sw_sub(v,two))>=0) return two;
+  SdfWide one=sw_add(candidate,sw(1.0f));
+  if (sw_sign(sw_sub(v,one))>=0) return one;
+  return candidate;
 }
 inline bool sjinteger(SdfJet a) {
-  return sjcompare(a,sj(float(sjfloor_value(a))))==0;
+  return sw_sign(sw_sub(sjwide_value(a),sjfloor_value(a)))==0;
 }
 inline SdfJet sjrenorm(float hi, float lo, float3 d) {
   float sum = hi + lo;
@@ -413,7 +436,7 @@ inline SdfJet sjabs(SdfJet a) {
   if (sjcompare(a,sj(0.0f))<0) return sjneg(a);
   return sjwide(sw(0.0f), abs(a.d));
 }
-inline SdfJet sjfloor(SdfJet a) { return sj(float(sjfloor_value(a)), float3(0.0f)); }
+inline SdfJet sjfloor(SdfJet a) { return sjwide(sjfloor_value(a), float3(0.0f)); }
 inline SdfJet sjfract(SdfJet a) { return sjsub(a,sjfloor(a)); }
 inline SdfJet sjmod(SdfJet a, SdfJet b) { return sjsub(a,sjmul(b,sjfloor(sjdiv(a,b)))); }
 inline SdfJet sjlength2(SdfJet x, SdfJet y) {
@@ -448,11 +471,13 @@ inline SdfJet sjextrusion(SdfJet x,SdfJet y,SdfJet z,SdfJet d2,SdfJet h) {
   return sjadd(sjmin(sjmax(w0,w1),sj(0.0f)),outside);
 }
 inline SdfJet sjbolt_nut(int kind,SdfJet x,SdfJet y,SdfJet z,
-                         thread const float* a,thread const float* alow) {
-  const float screw=12.0f, root2=0.7071067811865475f;
-  SdfJet radius=sjsub(sjlength2(x,y),sjpair(a[0],alow[0],float3(0.0f)));
+                         thread const float* a,thread const float* alow,
+                         float radius_tail = 0.0f) {
+  const float screw=12.0f;
+  SdfJet root2=sjwide({0x1.6a09e60000000p-1f,0x1.9fcef40000000p-27f,-0x1.8000000000000p-52f});
+  SdfJet radius=sjsub(sjlength2(x,y),sjwide(sw_add(sw_add(sw(a[0]), sw(alow[0])), sw(radius_tail))));
   SdfJet az=sjatan2(y,x);
-  SdfJet phase=sjsub(sjscale(z,screw),sjscale(az,1.0f/kPluginSdfPi/2.0f));
+  SdfJet phase=sjsub(sjscale(z,screw),sjscale(sjdiv(az,sjwide({0x1.921fb60000000p+1f,-0x1.777a5c0000000p-24f,-0x1.0000000000000p-48f})),0.5f));
   SdfJet triangle;
   if (sjinteger(phase)) {
     // At an integer thread phase, fract's value jumps between 0 and 1, but
@@ -463,22 +488,23 @@ inline SdfJet sjbolt_nut(int kind,SdfJet x,SdfJet y,SdfJet z,
   } else {
     triangle=sjabs(sjsub(sjfract(phase),sj(0.5f)));
   }
-  SdfJet threadv=sjscale(sjsub(radius,sjscale(triangle,1.0f/screw)),root2);
-  SdfJet cone=sjscale(sjsub(z,radius),root2);
-  SdfJet k=sj(6.0f/kPluginSdfPi/2.0f);
-  SdfJet angle=sjdiv(sjneg(sjfloor(sjadd(sjscale(az,k.v),sj(0.5f)))),k);
-  SdfJet s0=sjsin(angle), s1=sjsin(sjadd(angle,sj(kPluginSdfPi*0.5f)));
+  // Pinned source sqrt(2.)/2. binary64 constant, existing three-word carrier.
+  SdfJet threadv=sjmul(sjsub(radius,sjdiv(triangle,sj(screw))),root2);
+  SdfJet cone=sjmul(sjsub(z,radius),root2);
+  SdfJet k=sjwide({0x1.e8ec8a0000000p-1f,0x1.2bab300000000p-27f,0x1.0000000000000p-51f});
+  SdfJet angle=sjdiv(sjneg(sjfloor(sjadd(sjmul(az,k),sj(0.5f)))),k);
+  SdfJet s0=sjsin(angle), s1=sjsin(sjadd(angle,sjwide({0x1.921fb60000000p+0f,-0x1.777a5c0000000p-25f,-0x1.0000000000000p-49f})));
   SdfJet xr=sjsub(sjmul(s1,x),sjmul(s0,y));
   SdfJet head=sjsub(xr,sj(0.5f));
   head=sjintersection(head,sjsub(sjabs(sjadd(z,sj(0.25f))),sj(0.25f)));
-  head=sjintersection(head,sjscale(sjsub(sjadd(z,radius),sj(0.22f)),root2));
+  head=sjintersection(head,sjmul(sjsub(sjadd(z,radius),sjwide({0x1.c28f5c0000000p-3f,0x1.47ae140000000p-30f,0x1.0000000000000p-55f})),root2));
   if(kind==1) {
     SdfJet bolt=sjsubtraction(threadv,sjsub(sj(0.5f),sjabs(sjadd(z,sj(0.5f)))));
-    bolt=sjsubtraction(bolt,sjadd(cone,sj(root2)));
+    bolt=sjsubtraction(bolt,sjadd(cone,root2));
     return sjunion(bolt,head);
   }
-  SdfJet hole=sjsubtraction(threadv,sjadd(cone,sj(0.5f*root2)));
-  hole=sjunion(hole,sjsub(sjneg(cone),sj(0.05f*root2)));
+  SdfJet hole=sjsubtraction(threadv,sjadd(cone,sjwide({0x1.6a09e60000000p-2f,0x1.9fcef40000000p-28f,-0x1.8000000000000p-53f})));
+  hole=sjunion(hole,sjsub(sjneg(cone),sjwide({0x1.21a1860000000p-5f,-0x1.c0139e0000000p-30f,-0x1.4000000000000p-55f})));
   return sjsubtraction(head,hole);
 }
 inline SdfJet sjbowl(SdfJet x,SdfJet y,SdfJet z,thread const float* a,
@@ -502,26 +528,63 @@ inline SdfJet sjsmooth_union(SdfJet a,SdfJet b,SdfJet k) {
 inline SdfJet sjsmooth_intersection(SdfJet a,SdfJet b,SdfJet k) {
   return sjsubtraction(sjintersection(a,b),sjsmooth_union(sjsubtraction(a,b),sjsubtraction(b,a),k));
 }
-inline SdfJet sjgear2d(SdfJet x,SdfJet y,thread const float* a,
-                       thread const float* alow) {
-  SdfJet alpha=sjpair(a[0],alow[0],float3(0.0f));
-  SdfJet D=sjpair(a[1],alow[1],float3(0.0f));
-  SdfJet N=sjpair(a[2],alow[2],float3(0.0f));
-  SdfJet psi=sjadd(sjsub(sjscale(sjmul(N,N),3.096e-5f),
-                          sjscale(N,6.557e-3f)),sj(0.551f));
+inline SdfWide sw_sincos_retained_reduced(SdfWide r,bool want_sin) {
+  SdfWide rr=sw_mul(r,r),term=want_sin?r:sw(1.0f),sum=term;
+  for(int n=1;n<=12;n++) {
+    float den=want_sin?float((2*n)*(2*n+1)):float((2*n-1)*(2*n));
+    term=sw_sub(sw(0.0f),sw_div(sw_mul(term,rr),sw(den)));
+    sum=sw_add(sum,term);
+  }
+  return sum;
+}
+inline SdfWide sw_sincos_retained_value(SdfWide x,bool want_sin) {
+  float scaled=((x.hi+x.mid)+x.lo)*0.63661977236758134308f;
+  int q=int(rint(scaled));
+  SdfWide half_pi={0x1.921fb60000000p+0f,-0x1.777a5c0000000p-25f,-0x1.0000000000000p-49f};
+  SdfWide r=sw_sub(x,sw_mul(half_pi,sw(float(q))));
+  SdfWide quarter_pi=sw_mul(half_pi,sw(0.5f));
+  if(sw_sign(sw_sub(r,quarter_pi))>0){q+=1;r=sw_sub(r,half_pi);}
+  else if(sw_sign(sw_add(r,quarter_pi))<0){q-=1;r=sw_add(r,half_pi);}
+  int quadrant=((q%4)+4)%4;
+  bool use_sin=want_sin?(quadrant==0||quadrant==2):(quadrant==1||quadrant==3);
+  SdfWide value=sw_sincos_retained_reduced(r,use_sin);
+  bool negative=want_sin?(quadrant==2||quadrant==3):(quadrant==1||quadrant==2);
+  return negative?sw_sub(sw(0.0f),value):value;
+}
+inline SdfJet sjcos_full_value(SdfJet a) {
+  SdfWide value=sw_sincos_retained_value(sjwide_value(a),false);
+  float2 old_derivative_sine=sdsin_cos(float2(a.v,a.e),true);
+  return sjwide(value,-(old_derivative_sine.x+old_derivative_sine.y)*a.d);
+}
+inline SdfJet sjacos_full_value(SdfJet a) {
+  if(sjcompare(a,sj(1.0f))>=0) return sjcompare(a,sj(1.0f))==0 ? sj(0.0f,-a.d) : sj(0.0f);
+  if(sjcompare(a,sj(-1.0f))<=0) return sjrenorm(kSdfPiHi,kSdfPiLo,float3(0.0f));
+  SdfWide av=sjwide_value(a);
+  SdfWide one_minus=sw_mul(sw_sub(sw(1.0f),av),sw_add(sw(1.0f),av));
+  SdfWide den=sw_sqrt(one_minus);
+  float2 value=sdatan2(float2(den.hi,den.mid),float2(a.v,a.e));
+  float derivative_den=(den.hi+den.mid)+den.lo;
+  return sjrenorm(value.x,value.y,derivative_den>0.0f ? -a.d/derivative_den : float3(0.0f));
+}
+inline SdfJet sjgear2d_full_values(SdfJet x,SdfJet y,thread const float* a,
+                       thread const float* alow, thread const float* atail) {
+  SdfJet alpha=sjwide({a[0],alow[0],atail[0]});
+  SdfJet D=sjwide({a[1],alow[1],atail[1]});
+  SdfJet N=sjwide({a[2],alow[2],atail[2]});
+  SdfJet psi=sjadd(sjfma(sjmul(N,sjwide({0x1.03b6180000000p-15f,-0x1.09c0400000000p-48f,0x0.0p+0f})),N,sjmul(N,sjneg(sjwide({0x1.adb8340000000p-8f,0x1.1ea78c0000000p-33f,-0x1.0000000000000p-57f})))),sjwide({0x1.1a1cac0000000p-1f,0x1.0624de0000000p-30f,0x0.0p+0f}));
   SdfJet R=sjscale(D,0.5f), rho=sjlength2(x,y);
-  SdfJet Pd=sjdiv(N,D), P=sjdiv(sj(kPluginSdfPi),Pd);
+  SdfJet Pd=sjdiv(N,D), P=sjdiv(sjwide({0x1.921fb60000000p+1f,-0x1.777a5c0000000p-24f,-0x1.0000000000000p-48f}),Pd);
   SdfJet addendum=sjdiv(sj(1.0f),Pd);
   SdfJet Do=sjadd(D,sjscale(addendum,2.0f));
-  SdfJet Ro=sjscale(Do,0.5f), h=sjdiv(sj(2.2f),Pd);
-  SdfJet innerR=sjsub(sjsub(Ro,h),sjscale(D,0.14f));
-  SdfJet inner=sjpair(a[4],alow[4],float3(0.0f));
+  SdfJet Ro=sjscale(Do,0.5f), h=sjdiv(sjwide({0x1.19999a0000000p+1f,-0x1.99999a0000000p-25f,0x1.0000000000000p-50f}),Pd);
+  SdfJet innerR=sjsub(sjsub(Ro,h),sjmul(D,sjwide({0x1.1eb8520000000p-3f,-0x1.47ae140000000p-31f,0x0.0p+0f})));
+  SdfJet inner=sjwide({a[4],alow[4],atail[4]});
   if(sjcompare(inner,sj(0.0f))>=0) innerR=sjscale(inner,0.5f);
   if(sjcompare(sjsub(innerR,rho),sj(0.0f))>0) return sjsub(innerR,rho);
-  if(sjcompare(sjsub(Ro,rho),sj(-0.2f))<0) return sjsub(rho,Ro);
-  SdfJet Rb=sjscale(sjmul(D,sjcos(psi)),0.5f);
+  if(sjcompare(sjsub(Ro,rho),sjwide({-0x1.99999a0000000p-3f,0x1.99999a0000000p-29f,-0x1.0000000000000p-54f}))<0) return sjsub(rho,Ro);
+  SdfJet Rb=sjscale(sjmul(D,sjcos_full_value(psi)),0.5f);
   SdfJet fi=sjadd(sjatan2(y,x),alpha);
-  SdfJet stride=sjdiv(P,R), invAlpha=sjacos(sjdiv(Rb,R));
+  SdfJet stride=sjdiv(P,R), invAlpha=sjacos_full_value(sjdiv(Rb,R));
   SdfJet invPhi=sjsub(sjtan(invAlpha),invAlpha);
   SdfJet shift=sjsub(sjscale(stride,0.5f),sjscale(invPhi,2.0f));
   SdfJet halfShift=sjscale(shift,0.5f);
@@ -529,8 +592,8 @@ inline SdfJet sjgear2d(SdfJet x,SdfJet y,thread const float* a,
   SdfJet fib=sjsub(sjmod(sjadd(sjneg(fi),sjneg(halfShift)),stride),halfShift);
   SdfJet da=sj(-1.0e6f),db=sj(-1.0e6f);
   if(sjcompare(Rb,rho)<0) {
-    SdfJet arc=sjacos(sjdiv(Rb,rho));
-    SdfJet ta=sjsqrt(sjmax(sjsub(sjmul(rho,rho),sjmul(Rb,Rb)),sj(0.0f)));
+    SdfJet arc=sjacos_full_value(sjdiv(Rb,rho));
+    SdfJet ta=sjsqrt(sjmax(sjfma(rho,rho,sjneg(sjmul(Rb,Rb))),sj(0.0f)));
     da=sjsub(ta,sjmul(sjadd(fia,arc),Rb));
     db=sjsub(ta,sjmul(sjadd(fib,arc),Rb));
   }
@@ -539,14 +602,20 @@ inline SdfJet sjgear2d(SdfJet x,SdfJet y,thread const float* a,
   SdfJet wall=sjsub(stride,shift);
   SdfJet walls=sjintersection(sjsub(fia,wall),sjsub(fib,wall));
   cogs=sjintersection(walls,cogs);
-  cogs=sjsmooth_intersection(outer,cogs,sjscale(D,0.0035f));
+  cogs=sjsmooth_intersection(outer,cogs,sjmul(D,sjwide({0x1.cac0840000000p-9f,-0x1.db22d00000000p-34f,-0x1.c000000000000p-59f})));
   cogs=sjsmooth_union(low,cogs,sjadd(sjsub(Rb,Ro),h));
   return sjsubtraction(cogs,crown);
 }
+inline SdfJet sjgear2d(SdfJet x,SdfJet y,thread const float* a,
+                       thread const float* alow) {
+  const float zero_tail[5]={0.0f,0.0f,0.0f,0.0f,0.0f};
+  return sjgear2d_full_values(x,y,a,alow,zero_tail);
+}
 inline SdfJet sjdistance_xyz(int kind,SdfJet x,SdfJet y,SdfJet z,
                              thread const float* a,
-                             thread const float* alow) {
-  if(kind==1 || kind==4) return sjbolt_nut(kind,x,y,z,a,alow);
+                             thread const float* alow,
+                             float radius_tail = 0.0f) {
+  if(kind==1 || kind==4) return sjbolt_nut(kind,x,y,z,a,alow,radius_tail);
   if(kind==2) return sjbowl(x,y,z,a,alow);
   if(kind==3) {
     SdfJet d=sjgear2d(x,y,a,alow);
@@ -1507,6 +1576,16 @@ inline float sw_value(SdfWide a) { return (a.hi + a.mid) + a.lo; }
 inline SdfWide sw_norm2(SdfWide x, SdfWide y) {
   // Pinned arm64 mju_norm(n=2) rounds y*y, then fuses x*x into that
   // accumulator before sqrt. Preserve that binary64 FMA boundary.
+  // Scale BEFORE products: scaling the already underflowed dot cannot
+  // recover a nonzero source norm. A common exact power of two commutes
+  // with these binary64 rounding boundaries in the admitted word range.
+  int exponent=max(sw_float_power_floor(x.hi),sw_float_power_floor(y.hi));
+  if (exponent!=-10000 && (exponent < -32 || exponent > 32)) {
+    SdfWide sx=sw_scale_wide_pow2(x,-exponent);
+    SdfWide sy=sw_scale_wide_pow2(y,-exponent);
+    return sw_scale_wide_pow2(
+        sw_sqrt(sw_source_fma(sx,sx,sw_mul(sy,sy))),exponent);
+  }
   return sw_sqrt(sw_source_fma(x, x, sw_mul(y, y)));
 }
 // Match the pinned arm64 mju_dot3 contraction: round y*y first, then fuse
@@ -1566,6 +1645,44 @@ inline void plugin_sdf_source_gradient_wide_bowl(
     output[axis] = float3(gradient.hi, gradient.mid, gradient.lo);
   }
 }
+// Preserve source binary64 norm/ratio mantissas when the unscaled norm's
+// low words lie below the float carrier range. This is local exponent
+// bookkeeping with the existing 53-bit arithmetic, not extra precision or
+// another field/search evaluation. No new persistent buffers or ABI words.
+inline void plugin_sdf_torus_gradient_range_scaled(
+    SdfWide x,SdfWide y,SdfWide z,SdfWide radius,int exy,
+    thread float3* output) {
+  SdfWide sx=sw_scale_wide_pow2(x,-exy);
+  SdfWide sy=sw_scale_wide_pow2(y,-exy);
+  SdfWide rho=sw_norm2(sx,sy);
+  int erho=exy+sw_float_power_floor(rho.hi);
+  int eq=max(erho,sw_float_power_floor(radius.hi));
+  SdfWide q=sw_sub(sw_scale_wide_pow2(rho,exy-eq),
+                   sw_scale_wide_pow2(radius,-eq));
+  int q_leading=sw_float_power_floor(q.hi);
+  int q_exponent=q_leading==-10000 ? -10000 : eq+q_leading;
+  int en=max(q_exponent,sw_float_power_floor(z.hi));
+  if (en==-10000) en=0;
+  SdfWide norm=sw_norm2(sw_scale_wide_pow2(q,eq-en),
+                         sw_scale_wide_pow2(z,-en));
+  int norm_leading=sw_float_power_floor(norm.hi);
+  int norm_exponent=norm_leading==-10000 ? -10000 : en+norm_leading;
+  SdfWide minval=sw_source_minval();
+  int ed=max(norm_exponent,sw_float_power_floor(minval.hi));
+  SdfWide norm_at_ed=sw_scale_wide_pow2(norm,en-ed);
+  SdfWide min_at_ed=sw_scale_wide_pow2(minval,-ed);
+  SdfWide denominator=sw_sign(sw_sub(norm_at_ed,min_at_ed))>0
+      ? norm_at_ed:min_at_ed;
+  SdfWide rx=sw_div(sx,rho),ry=sw_div(sy,rho);
+  SdfWide gx=sw_scale_wide_pow2(
+      sw_div(sw_mul(q,rx),denominator),eq-ed);
+  SdfWide gy=sw_scale_wide_pow2(
+      sw_div(sw_mul(q,ry),denominator),eq-ed);
+  SdfWide gz=sw_div(sw_scale_wide_pow2(z,-ed),denominator);
+  output[0]=float3(gx.hi,gx.mid,gx.lo);
+  output[1]=float3(gy.hi,gy.mid,gy.lo);
+  output[2]=float3(gz.hi,gz.mid,gz.lo);
+}
 inline void plugin_sdf_torus_gradient_wide(
     float3 p_hi, float3 p_lo, float3 p_tail, thread const float* a,
     thread const float* alow, thread const float* atail,
@@ -1574,6 +1691,11 @@ inline void plugin_sdf_torus_gradient_wide(
   SdfWide y = sw_add(sw_add(sw(p_hi.y), sw(p_lo.y)), sw(p_tail.y));
   SdfWide z = sw_add(sw_add(sw(p_hi.z), sw(p_lo.z)), sw(p_tail.z));
   SdfWide radius = sw_add(sw_add(sw(a[0]), sw(alow[0])), sw(atail[0]));
+  int exy=max(sw_float_power_floor(x.hi),sw_float_power_floor(y.hi));
+  if (exy!=-10000 && (exy < -32 || exy > 32)) {
+    plugin_sdf_torus_gradient_range_scaled(x,y,z,radius,exy,output);
+    return;
+  }
   SdfWide lenxy = sw_norm2(x, y);
   SdfWide q = sw_sub(lenxy, radius);
   SdfWide lenqz = sw_norm2(q, z);
@@ -1648,17 +1770,25 @@ inline SdfJet plugin_sdf_device_jet(int kind, float3 p,
 // Contact descent keeps the source point as a three-word expansion. Evaluate
 // the bundled callback at that represented point instead of rounding it to
 // float before evaluating its objective or its positive one-sided gradient.
-inline SdfJet plugin_sdf_device_jet_pair(int kind, float3 p_hi, float3 p_lo,
-                                         float3 p_tail,
-                                         device const float* values,
-                                         int base, int attribute_tail_base) {
-  float attributes[5], attributes_low[5], attributes_tail[5];
-  for (int i = 0; i < 5; ++i) {
-    attributes[i] = values[base + i];
-    attributes_low[i] = values[base + 5 + i];
-    attributes_tail[i] = attribute_tail_base >= 0
-        ? values[attribute_tail_base + i] : 0.0f;
+// Decode all existing point words before the fallback source field operations.
+inline SdfJet plugin_sdf_point_jet(float hi, float lo, float tail) {
+  return sjwide(sw_add(sw_add(sw(hi), sw(lo)), sw(tail)));
+}
+
+inline SdfJet plugin_sdf_thread_jet_values_xyz(int kind,SdfJet x,SdfJet y,
+    SdfJet z,thread const float* attributes,thread const float* attributes_low,
+    thread const float* attributes_tail) {
+  if(kind==3) {
+    SdfJet d2=sjgear2d_full_values(x,y,attributes,attributes_low,attributes_tail);
+    SdfJet height=sjscale(sjwide({attributes[3],attributes_low[3],attributes_tail[3]}),0.5f);
+    return sjextrusion(x,y,z,d2,height);
   }
+  return sjdistance_xyz(kind,x,y,z,attributes,attributes_low,attributes_tail[0]);
+}
+
+inline SdfJet plugin_sdf_thread_jet_pair(int kind, float3 p_hi, float3 p_lo,
+    float3 p_tail, thread const float* attributes,
+    thread const float* attributes_low, thread const float* attributes_tail) {
   if (kind == 2 || kind == 5) {
     SdfWide x = sw_add(sw_add(sw(p_hi.x), sw(p_lo.x)), sw(p_tail.x));
     SdfWide y = sw_add(sw_add(sw(p_hi.y), sw(p_lo.y)), sw(p_tail.y));
@@ -1670,74 +1800,85 @@ inline SdfJet plugin_sdf_device_jet_pair(int kind, float3 p_hi, float3 p_lo,
                             attributes_tail);
     return sjwide(distance, float3(0.0f));
   }
-  float3 zero = float3(0.0f);
-  return sjdistance_xyz(kind,
-      sjpair(p_hi.x, p_lo.x + p_tail.x, zero),
-      sjpair(p_hi.y, p_lo.y + p_tail.y, zero),
-      sjpair(p_hi.z, p_lo.z + p_tail.z, zero), attributes, attributes_low);
+  return plugin_sdf_thread_jet_values_xyz(kind,
+      plugin_sdf_point_jet(p_hi.x, p_lo.x, p_tail.x),
+      plugin_sdf_point_jet(p_hi.y, p_lo.y, p_tail.y),
+      plugin_sdf_point_jet(p_hi.z, p_lo.z, p_tail.z), attributes, attributes_low, attributes_tail);
+}
+
+inline SdfJet plugin_sdf_device_jet_pair(int kind, float3 p_hi, float3 p_lo,
+                                         float3 p_tail,
+                                         device const float* values,
+                                         int base, int attribute_tail_base) {
+  float attributes[5], attributes_low[5], attributes_tail[5];
+  for (int i = 0; i < 5; ++i) {
+    attributes[i] = values[base + i];
+    attributes_low[i] = values[base + 5 + i];
+    attributes_tail[i] = attribute_tail_base >= 0
+        ? values[attribute_tail_base + i] : 0.0f;
+  }
+  return plugin_sdf_thread_jet_pair(kind,p_hi,p_lo,p_tail,
+                                     attributes,attributes_low,attributes_tail);
 }
 
 inline float3 plugin_sdf_device_gradient(int kind, float3 p,
                                          device const float* values,
                                          int base);
 
-inline void plugin_sdf_device_gradient_pair(
-    int kind, float3 p_hi, float3 p_lo, float3 p_tail,
-    device const float* values, int base, int attribute_tail_base,
+inline void plugin_sdf_thread_gradient_pair(int kind, float3 p_hi,
+    float3 p_lo, float3 p_tail, thread const float* attributes,
+    thread const float* attributes_low, thread const float* attributes_tail,
     thread float3* output) {
   if (kind == 5) {
     // Preserve the source's analytic formula and singular axis behavior,
     // carrying point and attribute residuals through its binary64 operations.
-    float attributes[5], attributes_low[5], attributes_tail[5];
-    for (int i = 0; i < 5; ++i) {
-      attributes[i] = values[base + i];
-      attributes_low[i] = values[base + 5 + i];
-      attributes_tail[i] = attribute_tail_base >= 0
-          ? values[attribute_tail_base + i] : 0.0f;
-    }
     plugin_sdf_torus_gradient_wide(p_hi, p_lo, p_tail, attributes,
                                    attributes_low, attributes_tail, output);
     return;
   }
   if (kind == 2) {
-    float attributes[5], attributes_low[5], attributes_tail[5];
-    for (int i = 0; i < 5; ++i) {
-      attributes[i] = values[base + i];
-      attributes_low[i] = values[base + 5 + i];
-      attributes_tail[i] = attribute_tail_base >= 0
-          ? values[attribute_tail_base + i] : 0.0f;
-    }
     plugin_sdf_source_gradient_wide_bowl(p_hi, p_lo, p_tail, attributes,
                                          attributes_low, attributes_tail,
                                          output);
     return;
   }
   SdfWide eps = sw_source_eps();
-  float attributes[5], attributes_low[5];
-  for (int i = 0; i < 5; ++i) {
-    attributes[i] = values[base + i];
-    attributes_low[i] = values[base + 5 + i];
-  }
-  SdfJet base_value = sjdistance_xyz(kind,
-      sjpair(p_hi.x, p_lo.x, float3(0.0f)),
-      sjpair(p_hi.y, p_lo.y, float3(0.0f)),
-      sjpair(p_hi.z, p_lo.z, float3(0.0f)), attributes, attributes_low);
+  float radius_tail = attributes_tail[0];
+  SdfJet base_value = plugin_sdf_thread_jet_values_xyz(kind,
+      plugin_sdf_point_jet(p_hi.x, p_lo.x, p_tail.x),
+      plugin_sdf_point_jet(p_hi.y, p_lo.y, p_tail.y),
+      plugin_sdf_point_jet(p_hi.z, p_lo.z, p_tail.z), attributes, attributes_low, attributes_tail);
   SdfWide result[3];
   for (int axis = 0; axis < 3; ++axis) {
-    SdfJet x = sjpair(p_hi.x, p_lo.x, float3(0.0f));
-    SdfJet y = sjpair(p_hi.y, p_lo.y, float3(0.0f));
-    SdfJet z = sjpair(p_hi.z, p_lo.z, float3(0.0f));
+    SdfJet x = plugin_sdf_point_jet(p_hi.x, p_lo.x, p_tail.x);
+    SdfJet y = plugin_sdf_point_jet(p_hi.y, p_lo.y, p_tail.y);
+    SdfJet z = plugin_sdf_point_jet(p_hi.z, p_lo.z, p_tail.z);
     if (axis == 0) x = sjadd(x, sjwide(eps));
     else if (axis == 1) y = sjadd(y, sjwide(eps));
     else z = sjadd(z, sjwide(eps));
-    SdfJet shifted = sjdistance_xyz(kind, x, y, z, attributes,
-                                    attributes_low);
+    SdfJet shifted = plugin_sdf_thread_jet_values_xyz(kind, x, y, z, attributes,
+                                    attributes_low, attributes_tail);
     SdfJet delta = sjsub(shifted, base_value);
     result[axis] = sw_div(sjwide_value(delta), eps);
   }
   output[0] = float3(result[0].hi,result[0].mid,result[0].lo);
   output[1] = float3(result[1].hi,result[1].mid,result[1].lo);
   output[2] = float3(result[2].hi,result[2].mid,result[2].lo);
+}
+
+inline void plugin_sdf_device_gradient_pair(
+    int kind, float3 p_hi, float3 p_lo, float3 p_tail,
+    device const float* values, int base, int attribute_tail_base,
+    thread float3* output) {
+  float attributes[5], attributes_low[5], attributes_tail[5];
+  for (int i = 0; i < 5; ++i) {
+    attributes[i] = values[base + i];
+    attributes_low[i] = values[base + 5 + i];
+    attributes_tail[i] = attribute_tail_base >= 0
+        ? values[attribute_tail_base + i] : 0.0f;
+  }
+  plugin_sdf_thread_gradient_pair(kind,p_hi,p_lo,p_tail,
+                                  attributes,attributes_low,attributes_tail,output);
 }
 
 // Rigid contact consumes compact high/low attributes from its geometry
@@ -1759,7 +1900,52 @@ inline float3 plugin_sdf_device_gradient(int kind, float3 p,
 }
 
 #ifndef MUJOCO_METAL_SDF_HELPERS_ONLY
-kernel void query_bundled_plugin_sdf(
+// Lossless IEEE binary64 bits -> existing three-float/53-bit SdfWide carrier.
+// These two input words occupy the existing two parameter backings.
+inline bool plugin_sdf_decode_parameter_words(uint high_bits,uint low_bits,
+                                             thread SdfWide& decoded) {
+ decoded=sw(0.0f);
+ uint sign=high_bits&0x80000000u, exponent=(high_bits>>20)&0x7ffu;
+ uint fraction_high=high_bits&0x000fffffu;
+ if(exponent==0u) {
+  if(fraction_high!=0u || low_bits!=0u) return false;
+  decoded={as_type<float>(sign),0.0f,0.0f};return true;
+ }
+ if(exponent==0x7ffu) return false;
+ int e=int(exponent)-1023;
+ if(e < -149 || e > 127) return false;
+ // A sum of three F32 words is an integer multiple of 2^-149.
+ if(e < -97) {
+  uint discarded=uint(-97-e);
+  if(discarded<32u) {if((low_bits&((1u<<discarded)-1u))!=0u)return false;}
+  else if(discarded==32u) {if(low_bits!=0u)return false;}
+  else if(low_bits!=0u || (fraction_high&((1u<<(discarded-32u))-1u))!=0u)return false;
+ }
+ // Canonical leading F32 must remain finite at the overflow half-way tie.
+ if(e==127 && fraction_high==0x000fffffu && low_bits>=0xf0000000u)return false;
+ uint top=0x00800000u|(fraction_high<<3)|(low_bits>>29);
+ // The support guard makes every subnormal output already exactly F32.
+ if(e < -126) {
+  decoded={as_type<float>(sign|(top>>uint(-126-e))),0.0f,0.0f};return true;
+ }
+ uint remainder=low_bits&0x1fffffffu;
+ bool up=remainder>0x10000000u || (remainder==0x10000000u && (top&1u)!=0u);
+ uint rounded_top=top+uint(up);int high_e=e;
+ if(rounded_top==0x01000000u){rounded_top>>=1;++high_e;}
+ float high=as_type<float>(sign|(uint(high_e+127)<<23)|(rounded_top&0x007fffffu));
+ // Relative to the rounded HIGH, the entire residual fits signed 29 bits.
+ int residual=int(remainder)-(up?0x20000000:0);
+ float rounded_residual=float(residual);
+ int last_residual=residual-int(rounded_residual);
+ float middle=sw_scale_word_pow2(rounded_residual,e-52);
+ float low=sw_scale_word_pow2(float(last_residual),e-52);
+ if((as_type<uint>(middle)&0x7fffffffu)!=0u)middle=as_type<float>(as_type<uint>(middle)^sign);
+ if((as_type<uint>(low)&0x7fffffffu)!=0u)low=as_type<float>(as_type<uint>(low)^sign);
+ decoded={high,middle,low};
+ return isfinite(high)&&isfinite(middle)&&isfinite(low);
+}
+
+kernel void query_bundled_plugin_sdf_ieee_full_values(
     device const float* points [[buffer(0)]],
     device const int* plugin_instance [[buffer(1)]],
     device const int* instance_kind [[buffer(2)]],
@@ -1770,35 +1956,32 @@ kernel void query_bundled_plugin_sdf(
     device int* status [[buffer(6)]],
     constant int* dims [[buffer(7)]],
   uint gid [[thread_position_in_grid]]) {
-  int batch = dims[0], slots = dims[1], nplugin = dims[2];
-  int index = int(gid);
-  if (index >= batch * slots) return;
-  int instance = plugin_instance[index];
-  if (instance < 0) {
-    distance[index] = 0.0f;
-    gradient[3 * index] = gradient[3 * index + 1] = gradient[3 * index + 2] = 0.0f;
-    status[index] = 0;
-    return;
+  int batch=dims[0],slots=dims[1],nplugin=dims[2];int index=int(gid);
+  if(index>=batch*slots)return;
+  int instance=plugin_instance[index];
+  if(instance<0){distance[index]=0.0f;gradient[3*index]=gradient[3*index+1]=gradient[3*index+2]=0.0f;status[index]=0;return;}
+  if(instance>=nplugin){distance[index]=0.0f;gradient[3*index]=gradient[3*index+1]=gradient[3*index+2]=0.0f;status[index]=1;return;}
+  int kind=instance_kind[instance];
+  float attributes[5],attributes_low[5],attributes_tail[5];bool parameters_valid=true;
+  for(int i=0;i<5;i++){
+    SdfWide value;bool ok=plugin_sdf_decode_parameter_words(
+        as_type<uint>(plugin_attributes[instance*5+i]),
+        as_type<uint>(plugin_attributes_low[instance*5+i]),value);
+    parameters_valid=parameters_valid&&ok;
+    attributes[i]=value.hi;attributes_low[i]=value.mid;attributes_tail[i]=value.lo;
   }
-  if (instance >= nplugin) {
-    distance[index] = 0.0f;
-    gradient[3 * index] = gradient[3 * index + 1] = gradient[3 * index + 2] = 0.0f;
-    status[index] = 1;
-    return;
-  }
-  int kind = instance_kind[instance];
-  thread float attr[5];
-  for (int i = 0; i < 5; ++i) attr[i] = plugin_attributes[instance * 5 + i];
-  float3 point = float3(points[3 * index], points[3 * index + 1], points[3 * index + 2]);
-  float d = plugin_sdf_distance(kind, point, attr);
-  thread float attr_low[5];
-  for (int i = 0; i < 5; ++i) attr_low[i] = plugin_attributes_low[instance * 5 + i];
-  float3 g = plugin_sdf_gradient(kind, point, attr, attr_low);
-  bool valid = kind >= 1 && kind <= 5 && isfinite(d) && all(isfinite(g));
-  distance[index] = valid ? d : 0.0f;
-  gradient[3 * index] = valid ? g.x : 0.0f;
-  gradient[3 * index + 1] = valid ? g.y : 0.0f;
-  gradient[3 * index + 2] = valid ? g.z : 0.0f;
-  status[index] = valid ? 0 : 1;
+  if(kind<1 || kind>5 || !parameters_valid){distance[index]=0.0f;gradient[3*index]=gradient[3*index+1]=gradient[3*index+2]=0.0f;status[index]=1;return;}
+  float3 point=float3(points[3*index],points[3*index+1],points[3*index+2]),zero=float3(0.0f);
+  SdfJet objective=plugin_sdf_thread_jet_pair(kind,point,zero,zero,
+      attributes,attributes_low,attributes_tail);
+  float3 gradient_words[3];plugin_sdf_thread_gradient_pair(kind,point,zero,zero,
+      attributes,attributes_low,attributes_tail,gradient_words);
+  float d=sw_float32(sjwide_value(objective));
+  float3 g=float3(sw_float32({gradient_words[0].x,gradient_words[0].y,gradient_words[0].z}),
+                 sw_float32({gradient_words[1].x,gradient_words[1].y,gradient_words[1].z}),
+                 sw_float32({gradient_words[2].x,gradient_words[2].y,gradient_words[2].z}));
+  bool valid=isfinite(d)&&all(isfinite(g));
+  distance[index]=valid?d:0.0f;gradient[3*index]=valid?g.x:0.0f;
+  gradient[3*index+1]=valid?g.y:0.0f;gradient[3*index+2]=valid?g.z:0.0f;status[index]=valid?0:1;
 }
 #endif
