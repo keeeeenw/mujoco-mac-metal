@@ -3227,9 +3227,26 @@ inline PrimalFloatPair primal_compensated_dot_pair(
 // Hessian operators receive the canonical row-record pointer, not a dense
 // row-major float plane. Resolve every coefficient through the validated
 // dense/CSR accessor while retaining the compensated reduction.
-inline PrimalFloatPair primal_ccj_compensated_dot_pair(
+static __attribute__((noinline)) PrimalFloatPair primal_ccj_compensated_dot_pair(
     device const float* J, int row, device const float* vector, int nv) {
   float sum = 0.0f, correction = 0.0f;
+  device const int* h = ccj_header(J);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && row >= 0 && row < h[3]) {
+    device const int* rowptr = reinterpret_cast<device const int*>(J) + h[6];
+    device const int* columns = reinterpret_cast<device const int*>(J) + h[7];
+    int lo = rowptr[row], hi = rowptr[row + 1], nnz = h[5];
+    bool has_lo = ccj_has_lo_plane(h);
+    if (lo >= 0 && hi >= lo && hi <= nnz) {
+      for (int slot = lo; slot < hi; ++slot) {
+        int dof = columns[slot];
+        if (dof < 0 || dof >= nv) break;
+        primal_compensated_product_add_eff(
+            J[h[8] + slot], has_lo ? J[h[8] + nnz + slot] : 0.0f,
+            vector[dof], sum, correction);
+      }
+      return primal_pair_renormalize(sum, correction);
+    }
+  }
   for (int dof = 0; dof < nv; ++dof)
     primal_compensated_product_add_eff(ccj_get(J, row, dof, nv), ccj_get_lo(J, row, dof, nv), vector[dof], sum, correction);
   return primal_pair_renormalize(sum, correction);
@@ -8065,6 +8082,11 @@ inline int solve_pgs_thread(thread const float* W, thread const float* R,
       }
       improvement -= change;
     }
+    ++used;
+    improvement *= improvement_scale;
+    if (improvement < tolerance) break;
+  }
+  if (used > 0) {
     residual = 0.0f;
     for (int row = 0; row < n; ++row) if (enabled[row] && !elliptic_member[row]) {
       float grad = -rhs[row];
@@ -8078,6 +8100,7 @@ inline int solve_pgs_thread(thread const float* W, thread const float* R,
     }
     for (int block = 0; block < elliptic_count; ++block) {
       int start = elliptic_start[block], dim = elliptic_dim[block];
+      if (!enabled[start]) continue;
       thread float A[36], g[6], force[6], mu[5];
       for (int i = 0; i < 36; ++i) A[i] = 0.0f;
       for (int i = 0; i < 6; ++i) { g[i] = 0.0f; force[i] = 0.0f; }
@@ -8095,9 +8118,6 @@ inline int solve_pgs_thread(thread const float* W, thread const float* R,
       }
       residual = max(residual, elliptic_projected_residual(A, g, mu, dim, force));
     }
-    ++used;
-    improvement *= improvement_scale;
-    if (improvement < tolerance) break;
   }
   *final_residual = residual;
   return used;
@@ -8170,10 +8190,31 @@ inline void refine_minv_pair(device const float* L,
 // Rebuild one Delassus entry as a compensated pair for PGS. The retained W
 // plane stays the public/high workspace; every mass route retains the low
 // half of M^-1 J^T in its admitted Z_low plane.
-inline PrimalFloatPair pgs_delassus_pair(device const float* J,
+static __attribute__((noinline)) PrimalFloatPair pgs_delassus_pair(device const float* J,
     device const float* Z, device const float* Z_low, device const float* mass, constant int* dims,
     int batch, int world, int nr, int nv, int row, int col) {
   PrimalFloatPair value = {0.0f, 0.0f};
+  device const int* h = ccj_header(J);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && row >= 0 && row < h[3]) {
+    device const int* rowptr = reinterpret_cast<device const int*>(J) + h[6];
+    device const int* columns = reinterpret_cast<device const int*>(J) + h[7];
+    int lo = rowptr[row], hi = rowptr[row + 1], nnz = h[5];
+    bool has_lo = ccj_has_lo_plane(h);
+    if (lo >= 0 && hi >= lo && hi <= nnz) {
+      for (int slot = lo; slot < hi; ++slot) {
+        int k = columns[slot];
+        if (k < 0 || k >= nv) break;
+        float z_hi = Z[col * nv + k], z_low = Z_low[col * nv + k];
+        value = primal_pair_fma(J[h[8] + slot], {z_hi, z_low}, value);
+        if (has_lo) {
+          float _jlo = J[h[8] + nnz + slot];
+          if (_jlo != 0.0f)
+            value = primal_pair_add(value, primal_pair_product({_jlo, 0.0f}, {z_hi, z_low}));
+        }
+      }
+      return value;
+    }
+  }
   for (int k = 0; k < nv; ++k) {
     float z_low = Z_low[col * nv + k];
     value = primal_pair_fma(ccj_get(J, row, k, nv),
@@ -8353,6 +8394,11 @@ inline int solve_pgs_device(device const float* W, device const float* R, device
       }
       improvement -= change;
     }
+    ++used;
+    improvement *= improvement_scale;
+    if (improvement < tolerance) break;
+  }
+  if (used > 0) {
     residual = 0.0f;
     for (int row = 0; row < n; ++row) if (enabled[row] && !elliptic_member[row]) {
       float grad = -rhs[row];
@@ -8366,6 +8412,7 @@ inline int solve_pgs_device(device const float* W, device const float* R, device
     }
     for (int block = 0; block < elliptic_count; ++block) {
       int start = elliptic_start[block], dim = elliptic_dim[block];
+      if (!enabled[start]) continue;
       thread float A[36], g[6], force[6], mu[5];
       for (int i = 0; i < 36; ++i) A[i] = 0.0f;
       for (int i = 0; i < 6; ++i) { g[i] = 0.0f; force[i] = 0.0f; }
@@ -8383,9 +8430,6 @@ inline int solve_pgs_device(device const float* W, device const float* R, device
       }
       residual = max(residual, elliptic_projected_residual(A, g, mu, dim, force));
     }
-    ++used;
-    improvement *= improvement_scale;
-    if (improvement < tolerance) break;
   }
   *final_residual = residual;
   return used;
@@ -8430,14 +8474,84 @@ inline bool solver_component_row_pair(device const float* mass,
       scratch+6*nv, nullptr, 0, false, nv);
 }
 
-inline float solver_projected_row_dot(device const float* J, int row,
+static __attribute__((noinline)) float solver_projected_row_dot(device const float* J, int row,
     device const float* z, device const float* zlow, int nv) {
   PrimalFloatPair sum = {0.0f, 0.0f};
+  device const int* h = ccj_header(J);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && row >= 0 && row < h[3]) {
+    device const int* rowptr = reinterpret_cast<device const int*>(J) + h[6];
+    device const int* columns = reinterpret_cast<device const int*>(J) + h[7];
+    int lo = rowptr[row], hi = rowptr[row + 1], nnz = h[5];
+    bool has_lo = ccj_has_lo_plane(h);
+    if (lo >= 0 && hi >= lo && hi <= nnz) {
+      for (int slot = lo; slot < hi; ++slot) {
+        int dof = columns[slot];
+        if (dof < 0 || dof >= nv) break;
+        sum = primal_pair_add(sum, primal_pair_product(
+            {J[h[8] + slot], has_lo ? J[h[8] + nnz + slot] : 0.0f},
+            {z[dof], zlow[dof]}));
+      }
+      return sum.hi;
+    }
+  }
   for (int dof=0; dof<nv; dof++)
     sum = primal_pair_add(sum, primal_pair_product(
         {ccj_get(J, row, dof, nv), ccj_get_lo(J, row, dof, nv)},
         {z[dof], zlow[dof]}));
   return sum.hi;
+}
+
+static __attribute__((noinline)) bool ccj_row_has_low(device const float* J, int row, int nv) {
+  device const int* h = ccj_header(J);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && row >= 0 && row < h[3]) {
+    if (!ccj_has_lo_plane(h)) return false;
+    device const int* rowptr = reinterpret_cast<device const int*>(J) + h[6];
+    int lo = rowptr[row], hi = rowptr[row + 1], nnz = h[5];
+    if (lo >= 0 && hi >= lo && hi <= nnz) {
+      for (int s = lo; s < hi; ++s)
+        if (J[h[8] + nnz + s] != 0.0f) return true;
+      return false;
+    }
+  }
+  for (int k = 0; k < nv; ++k)
+    if (ccj_get_lo(J, row, k, nv) != 0.0f) return true;
+  return false;
+}
+
+static __attribute__((noinline)) float solver_assemble_w_entry(
+    device const float* J_world, device const float* z_b,
+    device const float* z_low_b, device const float* mass,
+    constant int* dims, int batch, int world, int nr, int nv,
+    int a, int b, bool b_has_low) {
+  bool has_low = b_has_low || ccj_row_has_low(J_world, a, nv);
+  if (has_low)
+    return solver_projected_row_dot(J_world, a, z_b, z_low_b, nv);
+  device const int* h = ccj_header(J_world);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && a >= 0 && a < h[3]) {
+    device const int* rowptr = reinterpret_cast<device const int*>(J_world) + h[6];
+    device const int* columns = reinterpret_cast<device const int*>(J_world) + h[7];
+    int lo = rowptr[a], hi = rowptr[a + 1], nnz = h[5];
+    if (lo >= 0 && hi >= lo && hi <= nnz) {
+      float v = 0.0f;
+      for (int s = lo; s < hi; ++s) {
+        int k = columns[s];
+        if (k < 0 || k >= nv) break;
+        float j_ak = J_world[h[8] + s];
+        v += j_ak * z_b[k];
+        if (dims[20] == -2)
+          v += j_ak * mass[component_pair_index(batch, world, b, k, nr, nv, true)];
+      }
+      return v;
+    }
+  }
+  float v = 0.0f;
+  for (int k = 0; k < nv; ++k) {
+    v += ccj_get(J_world, a, k, nv) * z_b[k];
+    if (dims[20] == -2)
+      v += ccj_get(J_world, a, k, nv) * mass[
+          component_pair_index(batch, world, b, k, nr, nv, true)];
+  }
+  return v;
 }
 
 kernel void solve_coupled_constraints(
@@ -11574,20 +11688,11 @@ kernel void solve_coupled_constraints_block(
       }
       }
     }
+    bool b_has_low = ccj_row_has_low(J_world, b, nv);
     for (int a = 0; a < nr; ++a) {
       if (!enabled[a]) continue;
-      float v = 0.0f;
-      for (int k = 0; k < nv; ++k) {
-        v += ccj_get(J_world, a, k, nv) * z_b[k];
-        if (dims[20] == -2)
-          v += ccj_get(J_world, a, k, nv) * mass[
-              component_pair_index(batch, world, b, k, nr, nv, true)];
-      }
-      bool has_low=false;
-      for(int k=0;k<nv;k++) has_low=has_low || ccj_get_lo(J_world,a,k,nv)!=0
-          || ccj_get_lo(J_world,b,k,nv)!=0;
-      W[a * nr + b] = has_low ? solver_projected_row_dot(J_world,a,
-          z_b,Z_low+b*nv,nv) : v;
+      W[a * nr + b] = solver_assemble_w_entry(J_world, z_b, Z_low + b * nv,
+          mass, dims, batch, int(world), nr, nv, a, b, b_has_low);
     }
   }
 

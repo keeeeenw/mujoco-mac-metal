@@ -3098,12 +3098,25 @@ class MetalCoupledConstraints:
         d = self.descriptor
         w = self._workspace
         nc = d.ncontacts_max
+        nr = d.nr
+        nr_joint = d.nr_joint
         cone_type = int(self._mjmodel_ref.opt.cone)
         rows = axis_data(w['contact_row_data'], self.batch_size, max(nc, 1)).detach().cpu().numpy()
+        dbg = (
+            w['workspace_debug'].detach().cpu().numpy().reshape(self.batch_size, self._debug_stride)
+            if nr and nr_joint
+            else None
+        )
         out = []
         for env in range(self.batch_size):
             mask_act, slot_act = counts[env]
-            act_rows = d.nr_joint
+            if dbg is not None:
+                r_plane = dbg[env, nr * nr : nr * nr + nr_joint]
+                ar_plane = dbg[env, nr * nr + nr : nr * nr + nr + nr_joint]
+                meta_plane = dbg[env, nr * nr + 6 * nr : nr * nr + 6 * nr + nr_joint]
+                act_rows = int(np.sum((r_plane > 0.0) | (ar_plane != 0.0) | (meta_plane > 0.5)))
+            else:
+                act_rows = 0
             for s in range(nc):
                 if rows[env, s, 0, 0] > 0.5:
                     cdim = int(d.contact_condim[s]) if s < len(d.contact_condim) else 3

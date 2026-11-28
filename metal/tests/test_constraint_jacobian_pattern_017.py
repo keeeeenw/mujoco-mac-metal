@@ -668,7 +668,7 @@ def test_primal_coupled_shader_never_treats_packed_record_as_dense_rows():
   curvature = source.split("inline float primal_accel_curvature_elliptic", 1)[1].split(
       "struct PrimalLinePoint", 1)[0]
   assert "J + row * nv" not in hessian_apply
-  assert "primal_ccj_compensated_dot_pair" in hessian_apply
+  assert "ccj_get(J," in hessian_apply and "ccj_get_lo(J," in hessian_apply
   assert "J + row * nv" not in curvature
   assert "J + (start + k) * nv" not in curvature
   assert "primal_ccj_compensated_dot_pair" in curvature

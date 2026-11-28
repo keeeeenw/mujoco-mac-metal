@@ -81,11 +81,8 @@ def test_estimate_is_deterministic_and_counts_memory():
   assert runtime["passive.force"] == 2 * model.nv * 4
   assert runtime["passive.wrench"] == 2 * model.nbody * 6 * 4
   assert runtime["passive.springpoly"] == max(model.njnt * 2, 1) * 4
-  assert runtime["passive.fk.model.body_pos"] == max(model.nbody * 3, 1) * 4
   assert runtime["model.smooth.tendon_j_colind"] == max(
       model.ten_J_colind.size, 1) * 4
-  assert runtime["passive.fk.model.mass_colind"] == max(
-      model.M_colind.size, 1) * 4
   # FK constants and high/low/tail outputs share physical arenas. The
   # admission envelope must count their backing allocations, not old views.
   assert runtime["fk.dims"] == 65 * 4
@@ -107,12 +104,14 @@ def test_estimate_is_deterministic_and_counts_memory():
   assert runtime["model.fk.static_int"] == int_words * 4
   assert runtime["model.fk.static_float"] == float_words * 4
   assert runtime["fk.pose_output_arena"] == output_words * 4
+  assert runtime["passive.fk.canonical.static_int"] == int_words * 4
+  assert runtime["passive.fk.canonical.static_float"] == float_words * 4
+  assert runtime["passive.fk.canonical.pose_output"] == output_words * 4
   assert "model.fk.geom_pos_pair" not in runtime
   assert runtime["flex_contact.vertex_low_tail_dispatch"] == 0
   assert runtime["flex_contact.zero_vertex_residual"] == 0
   assert runtime["flex_contact.zero_geom_residual"] == 0
-  assert runtime["passive.fk.auxiliary"] == (
-      max(1 + model.nbody + 2 * max(model.ntree, 1) + 2, 1) * 4)
+  assert runtime["passive.fk.canonical.auxiliary"] == runtime["fk.auxiliary"]
   assert runtime["transmission.position_length"] == (
       2 * max(model.nu, 1) * 4)
   assert runtime["transmission.dims"] == (8 + 2) * 4
@@ -614,7 +613,7 @@ def test_runtime_inventory_handles_empty_passive_joint_arrays():
   assert model.njnt == 0
   assert inventory["passive.springpoly"] == 1
   assert inventory["passive.damping"] == 1
-  assert inventory["passive.fk.qpos"] == 1
+  assert inventory["passive.fk.canonical.qpos"] == 1
 
 
 def test_passive_and_transmission_exact_backing_guards_are_preallocation():

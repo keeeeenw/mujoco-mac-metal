@@ -157,15 +157,15 @@ def test_island_discovery_and_sleep_wake_gpu():
   xml = """
   <mujoco>
     <option timestep="0.002" gravity="0 0 0">
-      <flag sleep="enable"/>
+      <flag sleep="enable" contact="disable"/>
     </option>
     <worldbody>
       <geom name="floor" type="plane" size="5 5 0.1"/>
-      <body name="box1" pos="-1 0 0.1">
+      <body name="box1" pos="-1 0 0.1" sleep="allowed">
         <joint name="j1" type="slide" axis="0 0 1"/>
         <geom type="box" size="0.1 0.1 0.1"/>
       </body>
-      <body name="box2" pos="1 0 0.1">
+      <body name="box2" pos="1 0 0.1" sleep="allowed">
         <joint name="j2" type="slide" axis="0 0 1"/>
         <geom type="box" size="0.1 0.1 0.1"/>
       </body>
@@ -180,28 +180,29 @@ def test_island_discovery_and_sleep_wake_gpu():
 
   from mujoco_metal.simulation import MetalSimulation
   sim = MetalSimulation(m, batch_size=1, profile="integrated_scalable_v1")
-  sim.islands.sleep_delay_steps = 3
   sim.reset()
 
-  # Step enough times for stationary bodies to fall asleep
-  for _ in range(5):
+  # Step through MuJoCo's pinned 10-frame countdown for stationary bodies to sleep
+  for _ in range(11):
     sim.step(1)
 
-  assert bool(sim.islands.tree_asleep[0, 0])
-  assert bool(sim.islands.tree_asleep[0, 1])
+  tree_state = sim._sleep_schedule.tree_state.cpu().numpy()
+  assert tree_state[0, 0] >= 0
+  assert tree_state[0, 1] >= 0
 
-  # Perturb tree 0 by setting qvel
-  sim._state._qvel[0, 0] = 0.5
-  sim.step(1)
+  # Perturb tree 0 via qfrc_applied
+  sim.step(1, qfrc_applied=np.array([[0.5, 0.0]], dtype=np.float32))
 
-  # Tree 0 should be awake, tree 1 remains asleep
-  assert not bool(sim.islands.tree_asleep[0, 0])
-  assert bool(sim.islands.tree_asleep[0, 1])
+  # Tree 0 should be awake (< 0), tree 1 remains asleep (>= 0)
+  tree_state = sim._sleep_schedule.tree_state.cpu().numpy()
+  assert tree_state[0, 0] < 0
+  assert tree_state[0, 1] >= 0
 
-  # Wake all
-  sim.islands.wake_all()
-  assert not bool(sim.islands.tree_asleep[0, 0])
-  assert not bool(sim.islands.tree_asleep[0, 1])
+  # Reset wakes non-init trees
+  sim.reset()
+  tree_state = sim._sleep_schedule.tree_state.cpu().numpy()
+  assert tree_state[0, 0] < 0
+  assert tree_state[0, 1] < 0
 
 
 def test_mjdsbl_island_gpu():
@@ -229,7 +230,9 @@ def test_healthy_neighbor_isolation_gpu():
   from mujoco_metal.simulation import MetalSimulation
   xml = """
   <mujoco>
-    <option timestep="0.002"/>
+    <option timestep="0.002">
+      <flag autoreset="disable"/>
+    </option>
     <worldbody>
       <geom name="floor" type="plane" size="5 5 0.1"/>
       <body name="b" pos="0 0 0.5">

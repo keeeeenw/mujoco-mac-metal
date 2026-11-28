@@ -28,6 +28,8 @@ simulations with CPU MuJoCo reference checks; the clips are not benchmarks.
 | [Friction carousel](friction_carousel.md) | A high-grip box stack rides a turntable while a low-grip sphere slips and rolls off | Solver completion: warm starts, convergence history, no-slip subsumption across grip stations |
 | [Tide jellyfish](tide_jellyfish.md) | Filter-driven fins flap in modeled fluid while a passive sphere drifts with the current | Integrators/passive: geom ellipsoid fluid + lift, stateful actuation, Euler trajectory parity |
 | [Pinball inspection table](pinball_table.md) | Two free balls drop onto force pads while motor-driven flippers sweep beneath a rangefinder array | Qualified POS/VEL/ACC sensors: touch, IMU accelerometer, RNE wrench, rangefinder dist/normal, loaded replay |
+| [Scalable marble feed](scalable_marble_factory.md) | Fifteen isolated marble lanes roll simultaneously through three-sided chutes | Qualified scalable execution: 90 DOFs, 45 pairs/slots, 270 active elliptic rows, CSR Jacobian, bitwise replay |
+| [Marble plinko factory](marble_plinko.md) | A marble drops through a 25-peg field with broadphase pruning | Qualified broadphase pruning and candidate compaction above legacy pair/slot ceilings |
 | [Magnetic crane](magnetic_crane.md) | A mocap hook carries a welded cargo box to a bin and releases it | Per-environment mocap inputs, weld attach/release, keyframe reset |
 | [Muscle-powered gripper](muscle_gripper.md) | Parallel jaws with supporting ledges, bin delivery and pedestal placement | Stateful actuation and contact-rich manipulation |
 | [Cable drawbridge](cable_drawbridge.md) | A routed cable hauls, goes slack and re-tensions a loaded deck | Spatial tendon wrapping, pulley division and spring/damping forces |

@@ -2099,3 +2099,64 @@ pass: maximum `qpos` error `9.0946e-8`, maximum `qvel` error `1.3352e-6`,
 maximum stored `sensordata` error `1.9463e-5`, peak touch force `82.4103`,
 peak body acceleration `274.7010`, and rangefinder hit fraction `1.0`.
 **Milestone 017 is next.**
+
+## Sequential scalable execution, sparse Jacobian, and native sleep qualification (017) — 2026-11-28
+
+Milestone 017 is accepted for model-derived scalable workspace capacities above
+historical ceilings (`nv > 64`, `npairs > 16`, `nslots > 24`, `nrows > 256`),
+component block-sparse mass factorization and restarted-GMRES implicit
+operators, dense/CSR/`mjJAC_AUTO` packed constraint Jacobians across `PGS`,
+`CG`, and `Newton`, broadphase pruning and candidate compaction, and
+device-owned multi-tree sleep/wake scheduling against the installed pinned
+MuJoCo 3.10.0 CPU engine (`libmujoco.3.10.0.dylib`), with MPS CPU fallback
+disabled (`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host physics fallback.
+Earlier milestones 005–016 retain their recorded producing revisions; Milestones
+018–020 remain open.
+
+Coverage spans:
+- Model-derived `CapacityLimits` sizing, strict memory-budget admission, and
+  explicit per-world status reporting (`CAPACITY_EXCEEDED`, fault isolation of
+  healthy batched neighbors with `mjDSBL_AUTORESET`).
+- Component block-sparse mass factorization/solve, tendon armature blocks, and
+  matrix-free restarted-GMRES implicit effective operators above legacy dense
+  ceilings.
+- Direct canonical dense, CSR (`mjJAC_SPARSE`), and `mjJAC_AUTO` packed
+  constraint Jacobians across `PGS`, `CG`, and `Newton` solvers for 72-DOF
+  and 90-DOF multi-contact systems.
+- Broadphase AABB pruning, active candidate compaction, and device-owned
+  multi-tree sleep/wake lifecycle (`sleep="init"` and `sleep="allowed"`,
+  10-frame sleep countdown, contact wake, applied-force wake, equality wake,
+  wake-step sensor refresh, and bitwise checkpoint replay).
+
+Targeted runtime and test repairs resolved four issues uncovered during
+qualification:
+1. Replaced `0..nv-1` per-column CSR binary searches in
+   `coupled_constraints.metal` (`primal_ccj_compensated_dot_pair`,
+   `pgs_delassus_pair`, `solver_projected_row_dot`, `ccj_row_has_low`, and
+   `solver_assemble_w_entry`) with `static __attribute__((noinline))` direct
+   CSR row-slot iteration and moved `solve_pgs_device`'s `5×5` elliptic QCQP
+   residual projection post-loop over active blocks only, cutting 90-DOF
+   multi-lane step wall time by `~2.5×` while preserving exact `PGS` pair
+   residuals (`10/10` `test_pgs_pair_pipeline.py`).
+2. Updated `MetalCoupledConstraints.active_counts()` in `coupled_constraints.py`
+   to count active joint/equality/tendon rows (`(R > 0) | (ar != 0) | (meta > 0.5)`)
+   rather than adding reserved `nr_joint` capacity unconditionally, matching
+   pinned CPU active row counts (`270 == 270` on `scalable_marble_factory`).
+3. Reconciled stale canonical FK buffer names in `test_capacity_017.py`,
+   packed source-precision Jacobian assertions in
+   `test_constraint_jacobian_pattern_017.py`, and explicit `sleep="allowed"` /
+   `_sleep_schedule` / `autoreset="disable"` contracts in `test_scalable_017.py`.
+
+All 12 existing 017 suites (212 items), `test_pgs_pair_pipeline.py` (10 items),
+`test_coverage_contract.py` (11 items), and all 5 checks in
+`test_scalable_sleep_qualification_017.py` (4 native GPU + 1 host) pass with
+zero failures.
+
+The 30-step 90-DOF `scalable_marble_factory` native vs CPU check, bitwise
+checkpoint restore replay, and fresh GIF
+(`a80fd4e9c32d11b46601e0e7b867a140cf02c515ff85984b80069605cdb97834`) pass with
+45 active pairs, 45 contact slots, 270 active rows, maximum `qpos` error
+`1.7592e-7`, maximum `qvel` error `7.6163e-6`, and bitwise replay `True`; the
+600-step `marble_plinko` check and fresh GIF
+(`237f0c3e681e517a0e4a7d244bf84d2f0f51b92b31dd451dd33e01539dec7d10`) pass with
+maximum `qpos` error `1.0701e-7`. **Milestone 018 is next.**
