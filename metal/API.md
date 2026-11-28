@@ -196,10 +196,13 @@ count or tolerance. Callers can retain smaller budgets explicitly, including
   instances. Mesh-heightfield uses the pinned common-CCD prism pipeline with
   up to50 contact witnesses. Heightfield-heightfield remains rejected.
 - SDF lowering admits plugin-free compiled octrees and the five pinned bundled
-  bolt/bowl/gear/nut/torus descriptors, including analytic-SDF, mesh-SDF and
-  SDF-SDF producers within their configured node and initpoint budgets.
-  Third-party SDF plugin classes remain rejected. Complete contact, Jacobian
-  and trajectory qualification is still open for several SDF cases.
+  bolt/bowl/gear/nut/torus descriptors, including Plane-SDF (three manifold
+  slots), analytic-SDF, mesh-SDF and SDF-SDF producers within their configured
+  node and initpoint budgets, while HField-SDF reserves zero contact slots with
+  the pinned unsupported warning. Third-party SDF plugin classes remain
+  rejected. Milestone 013 qualifies the rigid integrated-Euler SDF scope;
+  deformable flex-SDF and custom extension compositions retain Milestones 018
+  and 019.
 - Spatial tendon paths, limits, friction and equality are admitted by the
   integrated profiles, with source/compiler guards on unsupported armature
   combinations. Built-in USER actuator defaults and registered device-native

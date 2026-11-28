@@ -84,7 +84,12 @@ Milestone 012 qualifies all six rigid heightfield partners, strict geometry and
 full-mass forces, both CCD profiles, lifecycle/query contracts, and the complete
 rover/replay/GIF/native Mac viewer. Its accepted shared reference convention and
 compatibility limits are recorded in [qualification](metal/QUALIFICATION.md).
-Milestones 013–020 remain open.**
+Milestone 013 qualifies signed-distance collision across plugin-free compiled
+octrees, the five bundled analytic SDF providers, all eight rigid partners
+(including Plane-SDF and Mesh-SDF), seam/singularity neighborhoods, full-mass
+forces, true MPS fault isolation/repair, and the complete 900-step screw-chute
+comparison, loaded replays, 1× force-overlay GIF and bounded native Mac viewer.
+Milestones 014–020 remain open.**
 Inventory qualification does not establish native physics correctness. Earlier
 bounded capabilities and selected development fixtures remain usable and retain
 their passing checks. Further milestones are qualified individually, in order.
@@ -334,8 +339,10 @@ viewer pass the Milestone 012 qualification. The guide records the bounds.
 
 ### [SDF screw chute](metal/examples/sdf_chute.md)
 
-Marbles follow a helical implicit surface, illustrating the experimental SDF collision path.
-The guide records the fixture and its numerical limits.
+Three spheres descend a procedural helical SDF chute onto a plane floor with a
+live native contact/force overlay. The complete 900-step native/CPU comparison
+(`6.49e-8 m` max position error), loaded replays, 45-frame 1× overlay GIF and
+bounded native Mac viewer pass the Milestone 013 qualification.
 
 ![SDF screw chute: recorded simulation](metal/examples/assets/sdf_chute.gif)
 
@@ -392,12 +399,11 @@ every feature combination. Additional cylinder/ellipsoid, mesh, heightfield,
 SDF, flex, solver, integrator, sensor and API paths are implemented in development,
 with different qualification levels documented in the [coverage contract](metal/COVERAGE.md).
 
-Known correctness gaps include the original mesh-SDF witness gate and bundled
-bowl/torus acceleration or trajectory comparisons. SDF arithmetic, contact-force
-precision, full feature composition and representation admission need further
-qualification. Full native regression, current wheel installation and complete
-demo requalification remain open. Historical clips demonstrate the configurations
-recorded in their guides; they do not qualify every current configuration.
+Remaining open milestones cover full solver/integrator matrices, sensors/rays,
+scalable/sleep composition, deformable flex physics, public API/extension
+closure, current wheel installation and complete cross-feature requalification.
+Historical clips demonstrate the configurations recorded in their guides; they
+do not qualify every current configuration.
 
 Per-environment model randomization is not connected to native stepping. Native
 rendering, RL integration, robot deployment, Linux/CUDA integration and broader

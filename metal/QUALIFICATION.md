@@ -1880,3 +1880,59 @@ HField–SDF and flex terrain retain separate milestones 013 and 018. Qualificat
 covers the original acceptance domain, not every possible model, scale,
 integrator or arbitrary nondiscrete tunneling guarantee. No full repository
 regression, new wheel, publication or performance claim follows from this work.
+
+
+## Sequential SDF collision qualification (013) — 2026-11-27
+
+Milestone 013 is accepted for the complete rigid signed-distance collision scope
+under the integrated Euler contract. The numerical runtime producer seal is
+`3353a008ea0ef6b10bb5bd4bf33271dd3cb387667c5d583cce33c887fbc50d46`, compared
+directly against the installed pinned MuJoCo 3.10.0 CPU engine (`libmujoco.3.10.0.dylib`
+and `libsdf_plugin.dylib`) without source modification or fallback. Earlier
+milestones 005–012 retain their recorded producing revisions; Milestones 014–020
+remain open.
+
+Coverage spans both plugin-free compiled mesh octrees (50-word/node bitwise
+triple-float32 AABB/coefficient reconstruction, trilinear leaf interpolation and
+root-box outside-domain projection) and all five pinned bundled analytic SDF
+providers (`bolt`, `bowl`, `gear`, `nut`, `torus`), including custom attributes,
+malformed descriptor fail-closed rejection, and distinct float32 probes on both
+sides of and directly on geometric seams, creases and symmetry-axis singularities.
+All eight admitted rigid partners—plane, sphere, capsule, ellipsoid, cylinder,
+box, compiled mesh and SDF—pass in both compiled geom orders and rotated/translated
+body/geom frames. Plane–SDF reserves three manifold slots without Halton descent
+seeds; Mesh–SDF traverses the compiled mesh BVH with Frank-Wolfe triangle support
+up to the 50-contact `mjMAXCONPAIR` cap; Analytic–SDF and SDF–SDF use staged
+32-seed tiled Halton gradient descent with source-rounded line-search trial
+retention. HField–SDF emits zero contacts and issues the pinned unsupported
+warning on query.
+
+All four friction dimensions (`1, 3, 4, 6`) under both pyramidal and elliptic
+cones, anisotropic 5-coefficient friction, `solmix`/priority/pair overrides,
+margin/gap, collision masks/`bodyexclude`, non-diagonal articulated full-mass
+force/acceleration parity, retained global solver certificates, entering impacts
+and frictional bowl trajectories pass. Exact 50-witness manifolds succeed, while
+a 51st unique valid witness fails closed (`contact_pair_count = -1`, `status = 4`)
+only in the affected world and clears warm force outputs. True MPS device-buffer
+faults—`NN = 0`, fractional root-child index `1.0 -> 0.5` (verified across 110
+checkpoints, 71,562 arrays/mode and 43 literal repaired physical fields),
+out-of-range child indices and invalid plugin support kinds—fail closed locally
+and recover identically upon 4-byte MPS restoration. The 148-item SDF suite,
+33-item `test_sdf_qualification_013.py` suite, and 128 shared-shader/inventory
+contract checks pass with zero failures.
+
+The unchanged 900-step `sdf_chute` rollout passes: maximum position error
+`6.4877e-8 m` (`0.0000649 mm`), final position error `2.9633e-8 m`, maximum
+quaternion error `8.0827e-8`, maximum compliant penetration `24.740 mm` (bound
+`35 mm`), peak native SDF force `18.403 N`, up to `3` simultaneous SDF contacts,
+and at most `5` solver iterations per step (limit `200`) with maximum native
+stopping diagnostic `3.2057e-6` below the `1e-5` model tolerance. Four impact
+steps (`506, 507, 514, 515`) exceed a supplemental `2e-6` static formed-Hessian
+diagnostic while satisfying the configured `1e-5` stopping rule. Loaded 20-step
+checkpoint replays, the 45-frame / `1.8 s` side-by-side native force-overlay GIF
+(`1x playback` denotes recorded GIF frame cadence, not simulation wall-clock
+speed), and a bounded native Mac viewer (`109` rendered native steps in `798.8 s`
+captured wall time vs `0.218 s` simulated time, `8` macOS GUI registration
+notices, `0` Metal/GPU errors, CPU stepping forbidden) pass. Third-party SDF
+plugins and deformable flex–SDF collision retain Milestones 018 and 019.
+**Milestone 014 is next.**
