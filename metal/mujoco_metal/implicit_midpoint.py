@@ -283,7 +283,8 @@ class FreeBodyMidpointProgram:
         if not torch.backends.mps.is_available() or not hasattr(torch.mps, 'compile_shader'):
             raise RuntimeError('free-body midpoint stage requires PyTorch MPS compile_shader')
         self._torch, self._device = (torch, torch.device('mps'))
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.free_body_midpoint
         d = self.descriptor
         self._arrays = {}

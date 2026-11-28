@@ -1997,3 +1997,54 @@ pass: maximum `qpos` error `4.5376e-8 m` (`0.0000454 mm`), maximum quaternion
 error `1.9902e-6 rad`, maximum penetration `6.419 mm` (bound `20 mm`), mean
 high-grip vs low-grip slip `0.05922 m/s` vs `0.33066 m/s`, and maximum stack gap
 `0.08000 m`. **Milestone 015 is next.**
+
+## Sequential integrator, fluid, and history qualification (015) — 2026-11-27
+
+Milestone 015 is accepted for `Euler`, `RK4`, `implicitfast`, and `implicit`
+integration, analytical velocity derivatives, inertia-box and per-geom ellipsoid
+fluid mechanics, and `mjSTATE_HISTORY` actuator/sensor delay lines against the
+installed pinned MuJoCo 3.10.0 CPU engine (`libmujoco.3.10.0.dylib`), with MPS
+CPU fallback disabled (`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host physics
+fallback. Earlier milestones 005–014 retain their recorded producing revisions;
+Milestones 016–020 remain open.
+
+Coverage spans:
+- Profile admission and fail-closed rejection across `integrated_euler_v1`,
+  `integrated_rk4_v1`, `integrated_implicitfast_v1`, and `integrated_implicit_v1`
+  (including `mjENBL_INVDISCRETE` rejection on `RK4`).
+- Complete 12-case integrated crosswalk (`Euler`, `RK4`, `implicitfast`,
+  `implicit` × `PGS`, `CG`, `Newton`) combining frictional contacts, joint
+  equalities, stateful filter actuation, fixed tendons, polynomial damping, and
+  fluid drag across batched worlds with exact mid-episode checkpoint replay.
+- Per-geom ellipsoid fluid (added-mass, Magnus and Kutta lift, blunt/slender/angular
+  viscous drag) coexisting with body inertia-box fluid across all four integrators
+  and `mjDSBL_EULERDAMP`.
+- Analytical velocity-derivative assembly (RNE Coriolis, polynomial joint damping,
+  tendon damping, actuator velocity bias, and nonsymmetric ellipsoid fluid)
+  verified against float64 central finite differences of CPU `qfrc_smooth`.
+- `mjSTATE_HISTORY` actuator and sensor delay lines across all three interpolation
+  modes (`interp` `0`, `1`, `2`) and all four integrators with exact checkpoint
+  restore replay, plus fourth-order `RK4` global error scaling (`O(dt^4)`).
+
+Targeted runtime repairs resolved three issues uncovered during qualification:
+1. Pinned MuJoCo 3.10.0 `mjd_ellipsoidFluid` symmetrizes the local 6×6 ellipsoid
+   fluid matrix (`0.5 * (B + B^T)`) under `mjINT_IMPLICITFAST`; added zero-allocation
+   COO symmetric column accumulation (`velocity_derivative_add_symmetric_column`)
+   and dense `0.5 * (D + D^T)` symmetrization on `implicitfast` forward and
+   discrete-inverse routes while preserving full nonsymmetric `D` on `implicit`.
+2. Guarded sparse CSR `canonical_rows` (`J_csr_values`) in
+   `prepare_forward_constraint` and omitted unbound `_r013` keywords on host
+   reset transaction mocks, plus cached compiled Metal shaders across the
+   remaining 19 shader-compiling modules.
+3. Reconciled `test_midpoint_simulation.py`'s failed-world recovery call to use
+   `sim.reset(env_ids=[1], ...)` so held `NaN` `qfrc_applied` state is cleared.
+
+All 25 existing integrator/fluid/history suites (233 items) and all 35 active
+checks in `test_integrator_fluid_qualification_015.py` (34 native GPU + 1 host)
+pass with zero failures.
+
+The 600-step `tide_jellyfish` native vs CPU check, loaded checkpoint replay, and
+fresh side-by-side 1× GIF (`68bd0061558cd0f226b8358e2d7910d2313bae173c2919511da2fe637b211704`)
+pass: maximum `qpos` error `1.5757e-7` (`0.000158 mm`), maximum `qvel` error
+`7.9134e-7`, early `qpos` error `2.8501e-8`, end `qpos` error `1.0532e-7`, fin
+flap amplitude `0.37090 rad`, and floater drift `0.32679 m`. **Milestone 016 is next.**

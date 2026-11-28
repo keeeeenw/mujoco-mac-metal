@@ -1601,9 +1601,9 @@ class MetalSimulation:
                 from mujoco_metal.sensor_lifecycle import lifecycle_transaction
                 _r013.inputs['prepared'] = prepared
                 _r013.preflight_original013_reset()
-                with lifecycle_transaction(self, _r013=_r013):
+                with (lifecycle_transaction(self) if getattr(_r013, '_ledger', None) is None else lifecycle_transaction(self, _r013=_r013)):
                     _reset_plugins_transactionally(getattr(self, '_native_plugins', ()), env_ids=env_ids)
-                    gen = self._state.reset(_prepared=prepared, _r013=_r013)
+                    gen = self._state.reset(_prepared=prepared) if getattr(_r013, '_ledger', None) is None else self._state.reset(_prepared=prepared, _r013=_r013)
                     if self._energy is not None:
                         if env_ids is None:
                             self._energy.zero_()
@@ -3721,7 +3721,8 @@ class MetalSimulation:
                     result = dict(coupled)
                     result['status'] = status
                     result['canonical_rows'] = self._coupled_constraints._assembly_views(include_optimizer_outputs=False)
-                    _r013.created('forward.constraint.canonical_J', result['canonical_rows']['J'])
+                    if 'J' in result['canonical_rows']:
+                        _r013.created('forward.constraint.canonical_J', result['canonical_rows']['J'])
                     result['canonical_descriptor'] = self._coupled_constraints.descriptor
                 result['status'] = self._forward_stages.invalid_row_status(result.get('status'), record)
                 _zero_invalid_rows(result.get('qacc'), record.row_valid, self._state)
@@ -4263,7 +4264,7 @@ class MetalSimulation:
             if self._spatial_tendons is not None and self._spatial_kin is not None:
                 self._spatial_tendons.run_damping_derivative_coo_device(self._spatial_kin, writer)
             if self._fluid is not None:
-                self._fluid.run_derivative_device(record.qpos, qvel, dynamics, self._smooth, edge_writer=writer)
+                self._fluid.run_derivative_device(record.qpos, qvel, dynamics, self._smooth, edge_writer=writer, symmetrize=integrator == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST))
             if self._actuators is not None:
                 self._actuation_force(record.qpos, qvel, dynamics['poses'], position_context=record.values[ForwardStage.POS]['context'].get('actuators'))
             if integrator == int(mujoco.mjtIntegrator.mjINT_IMPLICIT):
@@ -4285,7 +4286,7 @@ class MetalSimulation:
         if velocity.get('spatial_damping') is not None:
             spatial = velocity['spatial_damping']
             tendon_tangent = spatial if tendon_tangent is None else tendon_tangent + spatial
-        fluid_jacobian = self._fluid.run_derivative_device(record.qpos, qvel, dynamics, self._smooth) if self._fluid is not None else None
+        fluid_jacobian = self._fluid.run_derivative_device(record.qpos, qvel, dynamics, self._smooth, symmetrize=integrator == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)) if self._fluid is not None else None
         actuator_jacobian = None
         if self._actuators is not None:
             self._actuation_force(record.qpos, qvel, dynamics['poses'], position_context=record.values[ForwardStage.POS]['context'].get('actuators'))
@@ -4664,7 +4665,7 @@ class MetalSimulation:
         if self._spatial_tendons is not None and self._spatial_kin is not None:
             self._spatial_tendons.run_damping_derivative_coo_device(self._spatial_kin, writer)
         if self._fluid is not None:
-            self._fluid.run_derivative_device(qpos, qvel, dynamics, self._smooth, edge_writer=writer)
+            self._fluid.run_derivative_device(qpos, qvel, dynamics, self._smooth, edge_writer=writer, symmetrize=int(self._mjmodel.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST))
         if self.profile.name == 'integrated_implicit_v1':
             self._smooth.bias_derivative_device(qpos, qvel, dynamics, edge_values=values)
         if self._flex is not None:
@@ -5181,7 +5182,7 @@ class MetalSimulation:
                             if bool(getattr(self._implicitfast.descriptor, 'auto_derivative', False)):
                                 fluid_jac = None
                                 if getattr(self, '_fluid', None) is not None:
-                                    fluid_jac = self._fluid.run_derivative_device(state._qpos, state._qvel, dynamics, self._smooth)
+                                    fluid_jac = self._fluid.run_derivative_device(state._qpos, state._qvel, dynamics, self._smooth, symmetrize=True)
                                 implicit = self._implicitfast.run_device_auto(dynamics['mass_matrix'], self._rhs, getattr(self, '_damping_tangent', None) if getattr(self, '_passive', None) is not None else None, getattr(self, '_tendon_damping', None) if getattr(self, '_tendons', None) is not None else None, fluid_jacobian=fluid_jac, actuator_jacobian=getattr(self, '_actuator_velocity_derivative', None), flex_edge_derivative=flex_operators['edge_velocity_derivative'] if flex_operators is not None else None)
                             else:
                                 implicit = self._implicitfast.run_device(dynamics['mass_matrix'], self._rhs)

@@ -184,7 +184,8 @@ class MetalVelocityDerivativeValues:
             source_slots = np.zeros(1, dtype=np.int32)
         self._symmetric_lower_source_slots = _original013_create('_symmetric_lower_source_slots', torch.as_tensor(source_slots, dtype=torch.int32, device=self._device))
         self._symmetric_values = _original013_create('_symmetric_values', torch.zeros_like(self._values))
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
 
     @property
     def values(self):
@@ -215,7 +216,7 @@ class MetalVelocityDerivativeValues:
             return
         self._library.velocity_derivative_add_diagonal(self._values.reshape(-1), damping_magnitude.reshape(-1), self._diagonal_slots, self._dims, threads=self.batch_size * self.nv)
 
-    def add_column_device(self, column, derivative_column):
+    def add_column_device(self, column, derivative_column, *, symmetrize=False):
         """Add one exact source column directly to its compiled COO slots.
 
     This supports producers whose natural operation is a velocity-column
@@ -232,7 +233,8 @@ class MetalVelocityDerivativeValues:
         if self.edge_count == 0:
             return
         self._column_dims[3] = int(column)
-        self._library.velocity_derivative_add_column(self._values.reshape(-1), derivative_column.reshape(-1), self._edge_rows, self._edge_cols, self._column_dims, threads=self.batch_size * self.edge_count)
+        kernel = self._library.velocity_derivative_add_symmetric_column if symmetrize else self._library.velocity_derivative_add_column
+        kernel(self._values.reshape(-1), derivative_column.reshape(-1), self._edge_rows, self._edge_cols, self._column_dims, threads=self.batch_size * self.edge_count)
 
     def add_dense_source_device(self, derivative, *, sign=1):
         """Gather one transitional dense source into the compiled D-CSR union.

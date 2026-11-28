@@ -125,7 +125,7 @@ def test_mixed_free_trees_and_failed_world_reset():
   sticky = sim.state.snapshot()
   assert sticky.status[1] == failed.status[1]
   np.testing.assert_array_equal(sticky.qpos[1], prior.qpos[1])
-  sim.state.reset(env_ids=[1], qpos=q[1:2], qvel=v[1:2])
+  sim.reset(env_ids=[1], qpos=q[1:2], qvel=v[1:2])
   sim.step()
   reset = sim.state.snapshot()
   assert reset.status.tolist() == [0, 0]

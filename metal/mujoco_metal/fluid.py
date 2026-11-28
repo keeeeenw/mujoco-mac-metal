@@ -181,6 +181,8 @@ def fluid_derivative_reference(model, qpos, qvel):
                     rot = np.asarray(data.geom_xmat[gid]).reshape(3, 3)
                     Dl = _added_mass_jac(u, density, gf[gid, 6:9], gf[gid, 9:12]) + _viscous_jac(u, density, viscosity, size, gf[gid, 5], gf[gid, 4], gf[gid, 1], gf[gid, 2], gf[gid, 3])
                     Dl *= float(gf[gid, 0])
+                    if int(model.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST):
+                        Dl = 0.5 * (Dl + Dl.T)
                     J = _geom_jac6(model, data, gid)
                     R = _rot6(rot)
                     out[row] += J.T @ R @ Dl @ R.T @ J
@@ -443,7 +445,8 @@ class MetalInertiaBoxFluid:
         self._derivative_velocity = _original013_create('_derivative_velocity', torch.empty_like(self._derivative_base))
         self._derivative_column = _original013_create('_derivative_column', torch.empty_like(self._derivative_base))
         self._dummy = _original013_create('_dummy', torch.zeros(1, dtype=torch.float32, device=self._device))
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.inertia_box_fluid
         self._geom_kernel = self._library.ellipsoid_geom_fluid
 
@@ -476,7 +479,7 @@ class MetalInertiaBoxFluid:
             self._geom_kernel(self._body_parentid, self._body_rootid, self._body_jntadr, self._body_jntnum, self._jnt_type, self._jnt_dofadr, poses['body_quat'].reshape(-1), dynamics['cvel'].reshape(-1), dynamics['root_com'].reshape(-1), poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), self._geom_bodyid, self._geom_type, self._geom_size.reshape(-1), self._geom_fluid.reshape(-1), poses['geom_pos'].reshape(-1), poses['geom_quat'].reshape(-1), self._fluid, self._dims, self._output.reshape(-1), threads=(self.batch_size,), group_size=(1,))
         return self._output
 
-    def run_derivative_device(self, qpos, qvel, dynamics, smooth, *, edge_writer=None):
+    def run_derivative_device(self, qpos, qvel, dynamics, smooth, *, edge_writer=None, symmetrize=False):
         """Compute d(qfrc_fluid)/d(qvel), optionally writing compiled COO slots.
 
     The sparse writer path retains only a force-sized finite-difference
@@ -507,10 +510,12 @@ class MetalInertiaBoxFluid:
                 if edge_writer is None:
                     deriv[:, :, j] = column
                 else:
-                    edge_writer.add_column_device(j, column)
+                    edge_writer.add_column_device(j, column, symmetrize=symmetrize)
         finally:
             restored = smooth.run_velocity_device(position_context, qvel)
             self.run_device(qpos, qvel, restored)
         if edge_writer is not None:
             return edge_writer.values
+        if symmetrize:
+            deriv = (0.5 * (deriv + deriv.transpose(1, 2))).contiguous()
         return deriv

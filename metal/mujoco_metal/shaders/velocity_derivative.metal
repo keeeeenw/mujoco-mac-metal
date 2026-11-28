@@ -62,6 +62,26 @@ kernel void velocity_derivative_add_column(
   values[tid] += derivative_column[world * nv + row];
 }
 
+kernel void velocity_derivative_add_symmetric_column(
+    device float* values [[buffer(0)]],
+    device const float* derivative_column [[buffer(1)]],
+    device const int* edge_rows [[buffer(2)]],
+    device const int* edge_cols [[buffer(3)]],
+    constant int* dims [[buffer(4)]],
+    uint tid [[thread_position_in_grid]]) {
+  int nv = dims[0], edge_count = dims[1], batch = dims[2];
+  int index = dims[3], stride = max(edge_count, 1);
+  if (edge_count <= 0 || int(tid) >= batch * stride) return;
+  int world = int(tid) / stride;
+  int edge = int(tid) - world * stride;
+  int row = edge_rows[edge], col = edge_cols[edge];
+  if (row < 0 || row >= nv || col < 0 || col >= nv) return;
+  float add = 0.0f;
+  if (col == index) add += 0.5f * derivative_column[world * nv + row];
+  if (row == index) add += 0.5f * derivative_column[world * nv + col];
+  if (add != 0.0f) values[tid] += add;
+}
+
 inline void add_dense_source(
     device float* values, device const float* source,
     device const int* edge_rows, device const int* edge_cols,

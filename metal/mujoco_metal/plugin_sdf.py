@@ -235,7 +235,8 @@ class MetalPluginSDFQuery:
     if len(kinds) > (1 << 31) - 1:
       raise ValueError("plugin instance table exceeds signed int32 indexing")
     self._nplugin = nplugin
-    self._library = torch.mps.compile_shader(_SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(_SHADER.read_text(), torch)
     self._kernel = self._library.query_bundled_plugin_sdf_ieee_full_values
     self._instance_kind = torch.as_tensor(np.array(kinds, copy=True),
                                           dtype=torch.int32, device=self._device)

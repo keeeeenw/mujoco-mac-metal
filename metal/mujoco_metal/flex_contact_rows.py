@@ -132,7 +132,8 @@ class FlexContactRows:
         (*shape, 5), dtype=torch.float32, device=self.device)
     self.row_surface_velocity = torch.empty(
         shape, dtype=torch.float32, device=self.device)
-    self._shader = torch.mps.compile_shader(_SHADER.read_text()) if self.nslot else None
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._shader = compile_metal_shader(_SHADER.read_text(), torch) if self.nslot else None
     self._has_assembly = False
 
   @classmethod

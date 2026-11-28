@@ -96,7 +96,13 @@ exact constraint diagonal/impedance across dense and component mass routes,
 `mjSTATE_WARMSTART` cost-gated retention and `mjDSBL_WARMSTART`, `mjDSBL_ISLAND`
 multi-island vs monolithic parity, `iterations=0/1` budget boundaries, and the
 complete 700-step friction carousel, loaded checkpoint replay and 1× comparison GIF.
-Milestones 015–020 remain open.**
+Milestone 015 qualifies all four integrators (`Euler`, `RK4`, `implicitfast`,
+`implicit`), velocity derivatives, inertia-box and per-geom ellipsoid fluid
+(added-mass, Magnus/Kutta lift, blunt/slender/angular drag, and pinned
+`implicitfast` ellipsoid fluid symmetrization), `mjSTATE_HISTORY` actuator/sensor
+delay lines (`interp` `0/1/2`), fourth-order `RK4` refinement, and the complete
+600-step tide-jellyfish comparison, loaded replay and 1× comparison GIF.
+Milestones 016–020 remain open.**
 Inventory qualification does not establish native physics correctness. Earlier
 bounded capabilities and selected development fixtures remain usable and retain
 their passing checks. Further milestones are qualified individually, in order.

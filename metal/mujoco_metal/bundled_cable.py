@@ -194,7 +194,8 @@ class MetalBundledCable:
         self._dims = _original013_create('_dims', torch.tensor([self.batch_size, self.nv, int(model.nbody), self.nsegment, self.nq] + [1] * self.batch_size, dtype=torch.int32, device=device))
         self._flags = _original013_create('_flags', torch.zeros((1,), dtype=torch.int32, device=device))
         self._dummy = _original013_create('_dummy', torch.zeros((1,), dtype=torch.float32, device=device))
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.bundled_cable_force
 
     def run_device(self, qpos, poses, cdof, force_target, *, capture_target=None, world_mask=None):

@@ -50,7 +50,8 @@ class MetalQuaternionDerivatives:
     self._batch = torch.tensor([self.batch_size],dtype=torch.int32,device=self._device)
     self._modes = tuple(torch.tensor([i],dtype=torch.int32,device=self._device) for i in (0,1))
     self._scale = torch.zeros(1,dtype=torch.float32,device=self._device)
-    self._library = torch.mps.compile_shader(_SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(_SHADER.read_text(), torch)
     self._kernel = self._library.quaternion_derivatives
 
   def _input(self, value, width, name):

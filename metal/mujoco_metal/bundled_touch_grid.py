@@ -187,7 +187,8 @@ class MetalBundledTouchGrid:
         self._geom_body = _original013_create('_geom_body', torch.as_tensor(np.asarray(model.geom_bodyid, dtype=np.int32).copy(), dtype=torch.int32, device=device))
         self._sensor_meta = _original013_create('_sensor_meta', torch.as_tensor(np.asarray([(s.site_id, s.address, s.dimension, s.nchannel, s.size_x, s.size_y, s.parent_body, s.parent_weld) for s in self.sensors], dtype=np.int32).reshape(-1, 8).copy(), dtype=torch.int32, device=device))
         self._sensor_params = _original013_create('_sensor_params', torch.as_tensor(np.asarray([(s.fov_x, s.fov_y, s.gamma) for s in self.sensors], dtype=np.float32).reshape(-1, 3).copy(), dtype=torch.float32, device=device))
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.bundled_touch_grid
         self._dims = _original013_create('_dims', torch.tensor([self.batch_size, self.contact_capacity, self.ngeom, self.nbody, len(self.sensors), max((max(s.size_x, s.size_y) + 1 for s in self.sensors), default=1), self.nsite, self.nsensordata, int(model.opt.cone), self.pair_capacity], dtype=torch.int32, device=device))
         edge_stride = int(self._dims[5])

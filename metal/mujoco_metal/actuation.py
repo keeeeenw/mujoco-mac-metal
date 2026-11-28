@@ -300,7 +300,8 @@ class MetalScalarMotorForce:
       )
     self._torch = torch
     self._device = torch.device("mps")
-    self._library = torch.mps.compile_shader(_SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(_SHADER.read_text(), torch)
     self._kernel = self._library.scalar_motor_force
     self._dof = self._device_array(model.dof, torch.int32)
     self._gear = self._device_array(model.gear, torch.float32)

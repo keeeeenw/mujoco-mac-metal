@@ -1014,8 +1014,9 @@ class MetalActuators:
         derivative_width = max(edge_count, 1) if velocity_derivative_layout is not None else max(meta.nv, 1) ** 2
         if max(b * max(meta.nv, 1) * max(meta.nu, 1), b * derivative_width, b * max(meta.na, 1), b * max(meta.nbody, 1) * 6, meta.nu * 10, meta.nu * meta.nq) > _INT32_MAX:
             raise ValueError('actuator workspace exceeds int32 shader indexing capacity')
-        tlib = _torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'transmissions.metal').read_text())
-        alib = _torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'actuation.metal').read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        tlib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'transmissions.metal').read_text(), _torch)
+        alib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'actuation.metal').read_text(), _torch)
         self._kin_kernel = tlib.general_actuator_kinematics
         self._body_kernel = tlib.body_adhesion_moment
         self._cached_velocity_kernel = tlib.general_actuator_velocity_from_moment
@@ -1346,7 +1347,8 @@ class MetalDelayLine:
         self._device = _torch.device('mps')
         self.batch_size, self.nu = (int(batch_size), nu)
         self.nmax = int(max(int(np.max(nsample)), 1))
-        lib = _torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'actuation.metal').read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        lib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'actuation.metal').read_text(), _torch)
         self._record_kernel = lib.delay_record
         self._read_kernel = lib.delay_read
         self._nsample = _torch.as_tensor(nsample.copy(), dtype=_torch.int32, device=self._device)

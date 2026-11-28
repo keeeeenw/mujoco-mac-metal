@@ -227,7 +227,8 @@ class MetalEffectiveImplicitSolve:
         self.workspace_sizes = effective_gmres_workspace_sizes(batch=self.batch_size, nv=self.nv, edge_count=self.edge_count, krylov_dimension=self.krylov_dimension, max_iterations=self.max_iterations)
         self.krylov_dimension = int(self.krylov_dimension)
         self.max_iterations = int(self.max_iterations)
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._dims = _original013_create('_dims', torch.tensor([self.nv, self.edge_count, self.batch_size, self.krylov_dimension, self.max_iterations], dtype=torch.int32, device=self._device))
         self._params = _original013_create('_params', torch.zeros(3, dtype=torch.float32, device=self._device))
         self._edge_rows = _original013_create('_edge_rows', torch.as_tensor(packed_rows, dtype=torch.int32, device=self._device))

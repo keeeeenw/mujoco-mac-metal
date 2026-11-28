@@ -276,7 +276,8 @@ class MetalTransmissions:
         import torch
         self._torch = torch
         self._device = torch.device('mps')
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.scalar_transmission_force
 
         def tensor(values, dtype=torch.float32):

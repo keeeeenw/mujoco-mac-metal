@@ -38,7 +38,7 @@ PYTORCH_ENABLE_MPS_FALLBACK=0 PYTHONPATH=metal:metal/examples python metal/examp
 ![Tide jellyfish](assets/tide_jellyfish.gif)
 
 The `--headless --check` run asserts actual native behavior: fin flap
-amplitude above 0.15 rad (measured ~0.37), floater drift above 0.05 m
-(measured ~0.33), early parity exact (<5e-4), end parity within 3e-2
-(position) / 5e-2 (velocity). Typical native parity is sub-micro
-(~4e-7 position).
+amplitude above 0.15 rad (measured `0.37090 rad`), floater drift above 0.05 m
+(measured `0.32679 m`), early parity exact (`2.85e-8 < 5e-4`), end parity within
+3e-2 (`1.05e-7` position) / 5e-2 (`7.91e-7` max velocity), and full 600-step
+maximum position difference `1.58e-7`.

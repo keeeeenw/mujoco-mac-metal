@@ -372,7 +372,8 @@ class MetalSpatialTendonDynamics:
         meta = self._meta
         nq, nv, nt = (meta.nq, meta.nv, meta.ntendon)
         self._device = torch.device('mps')
-        lib = torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'tendons.metal').read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        lib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'tendons.metal').read_text(), torch)
         self._kin_kernel = lib.spatial_tendon_kinematics
         self._velocity_kernel = lib.spatial_tendon_velocity
         self._force_kernel = lib.spatial_tendon_forces
@@ -385,7 +386,7 @@ class MetalSpatialTendonDynamics:
                 raise ValueError('velocity derivative layout nv does not match spatial tendon model')
             from mujoco_metal.metal_kinematics import _validate_workspace_index_capacity
             _validate_workspace_index_capacity(batch_size, {'spatial_tendon.coo_damping_dims': 5, 'spatial_tendon.coo_edges': max(int(velocity_derivative_layout.edge_count), 1)}, {'nv': nv, 'edges': int(velocity_derivative_layout.edge_count)})
-            self._coo_damping_lib = torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'spatial_tendon_derivative.metal').read_text())
+            self._coo_damping_lib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'spatial_tendon_derivative.metal').read_text(), torch)
             self._coo_damping_kernel = self._coo_damping_lib.spatial_tendon_damping_coo
             self._coo_damping_dims = _original013_create('_coo_damping_dims', torch.tensor([nv, nt, batch_size, int(velocity_derivative_layout.edge_count), int(bool(int(model.opt.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_DAMPER)))], dtype=torch.int32, device=self._device))
         else:
@@ -472,7 +473,7 @@ class MetalSpatialTendonDynamics:
         self._source_pose = None
         self._source_path = None
         if any((path is not None and all((kind in (2, 3) for kind in path['types'])) for path in meta.paths)):
-            source_lib = torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'spatial_tendon_sites.metal').read_text())
+            source_lib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'spatial_tendon_sites.metal').read_text(), torch)
             self._site_source_kernel = source_lib.spatial_tendon_site_source
             width = 3 * meta.nsite + 7 * nbody + 6 * njnt
             self._source_pose = _original013_create('_source_pose', torch.zeros((b, 2, width), dtype=torch.float32, device=self._device))

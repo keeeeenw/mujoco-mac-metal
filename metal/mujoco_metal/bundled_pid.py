@@ -107,7 +107,8 @@ class MetalBundledPID:
         if self._device.type != 'mps':
             raise ValueError('MetalBundledPID requires an MPS device')
         self.batch_size, self.nu, self.na = (b, nu, na)
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.bundled_pid_stage
         self._params = _original013_create('_params', torch.as_tensor(params.copy(), dtype=torch.float32, device=device))
         self._flags = _original013_create('_flags', torch.as_tensor(flags.copy(), dtype=torch.int32, device=device))

@@ -281,7 +281,8 @@ class SensorSleepPolicy:
         self.sensor_refs = _original013_create('sensor_refs', torch.as_tensor(sensor_refs, dtype=torch.int32, device=self.device))
         self.out = _original013_create('out', torch.empty((self.batch_size, self.nsensor), dtype=torch.int32, device=self.device))
         self.dims = _original013_create('dims', torch.tensor([self.batch_size, self.nsensor, max(self.ntree, 1)], dtype=torch.int32, device=self.device))
-        self._kernel = torch.mps.compile_shader(_SHADER.read_text()).sensor_awake_mask
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._kernel = compile_metal_shader(_SHADER.read_text(), torch).sensor_awake_mask
 
     def run_device(self, tree_awake, *, out=None):
         import torch

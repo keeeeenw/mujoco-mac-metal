@@ -242,7 +242,8 @@ class MetalContact:
       raise RuntimeError("native contact requires PyTorch MPS compile_shader")
     self._torch = torch
     self._device = torch.device("mps")
-    self._library = torch.mps.compile_shader(_SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(_SHADER.read_text(), torch)
     self._kernel = self._library.contact_normal
     self._solve_kernel = self._library.solve_normal_contacts
     self._constants = {
