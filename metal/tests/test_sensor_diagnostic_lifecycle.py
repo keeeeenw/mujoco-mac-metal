@@ -223,8 +223,8 @@ def test_late_diagnostic_publication_failure_preserves_old_storage_and_record_co
   old_raw, old_status = sim._raw_sensordata, sim._sensor_plugin_status
   before = sim.snapshot()
   original = sensor_lifecycle.publish_sensor_diagnostics
-  def fail_after_binding(owner, values):
-    original(owner, values)
+  def fail_after_binding(owner, values, env_ids=None):
+    original(owner, values, env_ids=env_ids)
     assert owner._raw_sensordata is not old_raw
     raise RuntimeError('after diagnostic binding publication')
   monkeypatch.setattr(sensor_lifecycle, 'publish_sensor_diagnostics', fail_after_binding)

@@ -102,7 +102,8 @@ Milestone 015 qualifies all four integrators (`Euler`, `RK4`, `implicitfast`,
 `implicitfast` ellipsoid fluid symmetrization), `mjSTATE_HISTORY` actuator/sensor
 delay lines (`interp` `0/1/2`), fourth-order `RK4` refinement, and the complete
 600-step tide-jellyfish comparison, loaded replay and 1× comparison GIF.
-Milestones 016–020 remain open.**
+Milestone 016 qualifies complete `POS`/`VEL`/`ACC` sensor stages, spatial/frame/subtree/IMU/wrench/contact/energy/clock/magnetometer/camera/tactile/cutoff evaluation, standalone `mj_sensorPos`/`mj_sensorVel`/`mj_sensorAcc` stage isolation, independent `mj_geomDistance` and `mj_ray`/`mj_multiRay` queries across primitives, convex meshes, heightfields and SDF octrees, and the complete 600-step pinball inspection table, loaded replay and 1× comparison GIF.
+Milestones 017–020 remain open.**
 Inventory qualification does not establish native physics correctness. Earlier
 bounded capabilities and selected development fixtures remain usable and retain
 their passing checks. Further milestones are qualified individually, in order.

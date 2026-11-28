@@ -160,10 +160,12 @@ def test_native_ray_queries_isolate_bad_inputs_and_own_outputs():
 def test_public_ray_api_preserves_prepared_stages_and_checkpoint_trajectory(provided_dynamics):
   torch = pytest.importorskip('torch')
   from mujoco_metal import native_api
+  from mujoco_metal.capacity import CapacityLimits
   from mujoco_metal.simulation import MetalSimulation
   model = _scene()
   sim = MetalSimulation(model, batch_size=2,
-      qpos=np.asarray([[0.0],[0.1]],np.float32), profile='integrated_euler_v1')
+      qpos=np.asarray([[0.0],[0.1]],np.float32), profile='integrated_euler_v1',
+      limits=CapacityLimits(max_slots=64))
   record = native_api.mj_fwdPosition(sim,return_record=True,skipsensor=True)
   dynamics = native_api.mj_fwdVelocity(sim,record=record,skipsensor=True)
   query_dynamics = dynamics if provided_dynamics else None
@@ -396,9 +398,11 @@ def test_native_primitive_ray_utility_matches_pinned_explicit_poses(geomtype):
 def test_public_primitive_ray_utility_isolates_invalid_input_and_preserves_state():
   torch = pytest.importorskip('torch')
   from mujoco_metal import native_api
+  from mujoco_metal.capacity import CapacityLimits
   from mujoco_metal.simulation import MetalSimulation
   model = _scene()
-  sim = MetalSimulation(model,batch_size=2,profile='integrated_euler_v1')
+  sim = MetalSimulation(model,batch_size=2,profile='integrated_euler_v1',
+                        limits=CapacityLimits(max_slots=64))
   before = sim.snapshot()
   versions = (sim.state._qpos._version,sim.state._qvel._version,sim.state._time._version)
   pos,mat,size = np.zeros((2,3),np.float32),np.stack([np.eye(3,dtype=np.float32)]*2),np.ones((2,3),np.float32)

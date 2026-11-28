@@ -27,6 +27,7 @@ simulations with CPU MuJoCo reference checks; the clips are not benchmarks.
 | [SDF screw chute](sdf_chute.md) | Three balls traverse a helical SDF chute to the floor | SDF collision: Halton/descent witnesses vs spheres |
 | [Friction carousel](friction_carousel.md) | A high-grip box stack rides a turntable while a low-grip sphere slips and rolls off | Solver completion: warm starts, convergence history, no-slip subsumption across grip stations |
 | [Tide jellyfish](tide_jellyfish.md) | Filter-driven fins flap in modeled fluid while a passive sphere drifts with the current | Integrators/passive: geom ellipsoid fluid + lift, stateful actuation, Euler trajectory parity |
+| [Pinball inspection table](pinball_table.md) | Two free balls drop onto force pads while motor-driven flippers sweep beneath a rangefinder array | Qualified POS/VEL/ACC sensors: touch, IMU accelerometer, RNE wrench, rangefinder dist/normal, loaded replay |
 | [Magnetic crane](magnetic_crane.md) | A mocap hook carries a welded cargo box to a bin and releases it | Per-environment mocap inputs, weld attach/release, keyframe reset |
 | [Muscle-powered gripper](muscle_gripper.md) | Parallel jaws with supporting ledges, bin delivery and pedestal placement | Stateful actuation and contact-rich manipulation |
 | [Cable drawbridge](cable_drawbridge.md) | A routed cable hauls, goes slack and re-tensions a loaded deck | Spatial tendon wrapping, pulley division and spring/damping forces |

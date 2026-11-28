@@ -83,11 +83,12 @@ def lower_geometry_queries(model, batch_size=1, limits=None, *, query_pairs=None
 @lru_cache(maxsize=2)
 def _library(libccd):
     import torch
+    from mujoco_metal.source_identity import compile_metal_shader
     root = Path(__file__).parent / 'shaders'
     source = f'#define COMMON_CCD_USE_LIBCCD {int(libccd)}\n'
     for name in ('collision_primitives', 'common_ccd_core', 'common_native_ccd_support', 'convex_narrowphase', 'plugin_sdf', 'sdf_narrowphase', 'libccd_mpr', 'common_ccd_production', 'geometry_queries'):
         source += '\n' + (root / (name + '.metal')).read_text()
-    return torch.mps.compile_shader(source)
+    return compile_metal_shader(source, torch)
 
 @lru_cache(maxsize=2)
 def _sdf_library(libccd):

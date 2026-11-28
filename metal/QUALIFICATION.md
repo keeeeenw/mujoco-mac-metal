@@ -2048,3 +2048,54 @@ fresh side-by-side 1× GIF (`68bd0061558cd0f226b8358e2d7910d2313bae173c2919511da
 pass: maximum `qpos` error `1.5757e-7` (`0.000158 mm`), maximum `qvel` error
 `7.9134e-7`, early `qpos` error `2.8501e-8`, end `qpos` error `1.0532e-7`, fin
 flap amplitude `0.37090 rad`, and floater drift `0.32679 m`. **Milestone 016 is next.**
+
+## Sequential sensor, spatial, and ray query qualification (016) — 2026-11-27
+
+Milestone 016 is accepted for `POS`/`VEL`/`ACC` sensor families, standalone
+sensor stage publication, camera projection and optical rangefinder arrays,
+tactile/contact reductions, and independent `mj_geomDistance` and
+`mj_ray`/`mj_multiRay` query pipelines against the installed pinned MuJoCo
+3.10.0 CPU engine (`libmujoco.3.10.0.dylib`), with MPS CPU fallback disabled
+(`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host physics fallback. Earlier
+milestones 005–015 retain their recorded producing revisions; Milestones
+017–020 remain open.
+
+Coverage spans:
+- Complete `POS`/`VEL`/`ACC` sensor suite across kinematic/joint/tendon/actuator
+  positions, velocities and forces, limit sensors, `frame*` (`pos`, `quat`,
+  axes, linear/angular velocity and acceleration), `subtree*` (`com`, `linvel`,
+  `angmom`), IMU (`accelerometer`, `velocimeter`, `gyro`, `magnetometer`),
+  RNE wrenches (`force`, `torque`), `touch` and reduced `contact` slots,
+  `e_potential`/`e_kinetic`, `clock`, `insidesite`, `camprojection`,
+  `rangefinder` (`dist` + `normal`), `distance`/`normal`/`fromto`, tactile
+  surfaces, and `sensor_cutoff` clamping.
+- Standalone prepared stage isolation (`mj_sensorPos`, `mj_sensorVel`,
+  `mj_sensorAcc`) verifying higher-stage slots remain untouched during partial
+  evaluation, plus sensor history/delay buffer parity and transaction rollback.
+- Public `mj_geomDistance` witness and signed-distance parity (`atol=3e-5`) and
+  `mj_ray`/`mj_multiRay` parity across plane, sphere, capsule, cylinder,
+  ellipsoid, box, convex mesh, heightfield, and SDF octree surfaces, including
+  `geomgroup` masks, `flg_static`, `bodyexclude`, normals, and `-1` miss sentinels.
+
+Targeted repairs resolved three issues uncovered during qualification:
+1. Preserved pinned `engine_collision_gjk.c::epa` stopping (`upper - lower < tolerance`)
+   and face-witness selection on standalone `gq_source_distance` calls
+   (`triangle_closest_postpass = false`) plus cached shrunk-GJK mesh vertex
+   carryover (`a.cached_vertex`, `b.cached_vertex`), bringing penetrating
+   sphere–ellipsoid and symmetric sphere–mesh `mj_geomDistance` witness error
+   down to `1.45e-9` and `6.83e-10` without altering physical contact/heightfield
+   paths, and routed `geometry_queries._library` through the shared shader cache.
+2. Updated `test_sensor_diagnostic_lifecycle.py`'s injected post-binding fault
+   signature (`env_ids=None`) and explicit `CapacityLimits(max_slots=64)` in
+   `test_ray_queries_019.py`'s 58-slot hfield+primitive scene.
+
+All 31 existing sensor/spatial/ray/camera/tactile suites (740 active checks) and
+all 5 items in `test_sensor_ray_qualification_016.py` (4 native GPU + 1 host)
+pass with zero failures.
+
+The 600-step `pinball_table` native vs CPU check, mid-episode loaded checkpoint
+replay, and fresh side-by-side 1× GIF (`9d53c3ddd1909bc0a53c6319d1b1ef8969fb2664aed6bc91f59478b778c35ac1`)
+pass: maximum `qpos` error `9.0946e-8`, maximum `qvel` error `1.3352e-6`,
+maximum stored `sensordata` error `1.9463e-5`, peak touch force `82.4103`,
+peak body acceleration `274.7010`, and rangefinder hit fraction `1.0`.
+**Milestone 017 is next.**

@@ -15,20 +15,21 @@ Model: `pinball_table.xml` (integrated_euler_v1, pyramidal cone, 14 DoF:
 Verification (600 steps, dt 0.002):
 - CPU (`--mode cpu`): qpos/qvel/sensor errors 0 by construction; activity
   gates (touch peak 82.4, accel peak 274.7, range hits 100%).
-- Native (`--mode metal`): max qpos error 3.7e-07, max qvel error 7.7e-06,
-  max stored-sensor error 1.2e-03; same activity gates.
+- Native (`--mode metal`): max qpos error 9.1e-08, max qvel error 1.3e-06,
+  max stored-sensor error 1.9e-05; same activity gates and exact mid-episode
+  loaded checkpoint replay.
 - Stored `step_sensordata()` matches `mj_step` timing; `sensor_values()`
   re-evaluates at the post-step state for the overlay. Both paths are
-  covered by `metal/tests/test_sensor_rne_repair.py` (R01: exact ABI,
-  six-component wrench, branched COM, connect/weld composition).
+  covered by `metal/tests/test_sensor_rne_repair.py` and
+  `metal/tests/test_sensor_ray_qualification_016.py`.
 
-Media: side-by-side native vs CPU reference (300 steps, dt 0.002):
+Media: side-by-side native vs CPU reference (600 steps, dt 0.002):
 
 ![Pinball inspection table](assets/pinball_table.gif)
 
 Record it locally (headless):
 ```sh
-./run python metal/examples/pinball_table.py --headless --steps 300 --mode metal --record metal/examples/assets/pinball_table.gif
+./run python metal/examples/pinball_table.py --headless --check --steps 600 --mode metal --record metal/examples/assets/pinball_table.gif
 ```
 
 Run:
@@ -36,11 +37,8 @@ Run:
 ./run --cpu python metal/examples/pinball_table.py --headless --check --steps 600 --mode cpu
 ./run python metal/examples/pinball_table.py --headless --check --steps 600 --mode metal
 ```
-The `--record` path above regenerates the packaged GIF from the same
-600-step scene (first 300 steps shown).
+The `--record` path above regenerates the packaged GIF from the 600-step scene.
 
-Known gaps: SDF rays/geomdist, camera/
-tactile/plugin/user sensors stay 019-owned. The body FORCE/TORQUE sensors
-were restored in R01d after the cfrc assembly-interface repair (the 016
-multi-pair force mismatch traced to a displaced buffer binding, not the
-contact model).
+Notes: SDF octree rays/geomdist, camera projection/optical depth arrays, and
+tactile surfaces are qualified in Milestone 016; bundled plugin and user
+callback contracts retain their Milestone 019 extension scope.

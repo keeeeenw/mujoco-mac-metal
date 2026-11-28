@@ -1264,7 +1264,7 @@ static inline CommonCCDEpaResult common_ccd_source_epa(
     int face_capacity, int horizon_capacity, int horizon_stack_capacity,
     thread ContactGeom& contact, device float* epa_support_trace,
     device float* epa_face_trace, thread int& epa_support_count,
-    thread int& epa_face_count) {
+    thread int& epa_face_count, bool triangle_closest_postpass = true) {
   CommonCCDEpaResult out;
   out.distance=flex_dd(3.402823466e+38f);
   out.status=1;
@@ -1494,7 +1494,8 @@ static inline CommonCCDEpaResult common_ccd_source_epa(
       epa_face_trace[base+33]=float(support.index_b);
       epa_face_count++;
     }
-    if (flex_dd_compare_exact(flex_dd_sub(upper_k,lower),epa_tolerance)<0) break;
+    FlexDD stop_upper=triangle_closest_postpass ? upper_k : upper;
+    if (flex_dd_compare_exact(flex_dd_sub(stop_upper,lower),epa_tolerance)<0) break;
     // Pinned mjc_ccd::epa stops after a repeated support feature for discrete
     // pairs (mesh/box/HField with zero margin). This test follows its distance
     // tolerance check and precedes horizon expansion. The rigid production
@@ -1589,7 +1590,7 @@ static inline CommonCCDEpaResult common_ccd_source_epa(
   }
   FlexEpaFace nearest=faces[best_face];
   // Existing bounded live faces, actual nearest triangle, original numeric policy.
-  {
+  if (triangle_closest_postpass) {
     FlexDD closest_distance=flex_dd(3.402823466e+38f);
     int closest_face=-1;FlexDD3 closest_point=flex_dd3(float3(0));
     for(int i=0;i<face_count;i++) {

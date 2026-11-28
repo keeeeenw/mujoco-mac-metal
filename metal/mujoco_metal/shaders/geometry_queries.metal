@@ -42,6 +42,12 @@ static __attribute__((noinline)) int gq_source_distance(
   FlexDD tolerance=FlexDD{hull[tb],hull[tb+1],hull[tb+2]};
   FlexDD3 ca=FlexDD3{a.pos[0],a.pos[1],a.pos[2]},cb=FlexDD3{b.pos[0],b.pos[1],b.pos[2]};
   CommonCCDVertex simplex[4];
+  for (int i=0;i<4;i++) {
+    simplex[i].point_a=FlexDD3{flex_dd(0),flex_dd(0),flex_dd(0)};
+    simplex[i].point_b=simplex[i].point_a;
+    simplex[i].minkowski=simplex[i].point_a;
+    simplex[i].index_a=-1;simplex[i].index_b=-1;
+  }
   CommonCCDSupportObject sa=a,sb=b;
   FlexDD radius_a=flex_dd(0),radius_b=flex_dd(0);
   bool shrink_a=a.geom_type==2 || a.geom_type==3;
@@ -52,6 +58,8 @@ static __attribute__((noinline)) int gq_source_distance(
     FlexDD radii=flex_dd_source_add(radius_a,radius_b);
     CommonCCDGjkResult shallow=common_ccd_source_gjk(sa,sb,ca,cb,tolerance,
         flex_dd_source_add(cutoff,radii),iterations,hull,info,simplex,nullptr,0);
+    a.cached_vertex=sa.cached_vertex;
+    b.cached_vertex=sb.cached_vertex;
     if (shallow.status==1) return 0;
     if (shallow.status!=0) return -shallow.status;
     if (flex_dd_compare_exact(shallow.distance,tolerance)>0) {
@@ -73,7 +81,7 @@ static __attribute__((noinline)) int gq_source_distance(
   ContactGeom contact;int support_count=0,face_count=0;
   CommonCCDEpaResult epa=common_ccd_source_epa(simplex,gjk.simplex_count,a,b,
       iterations,tolerance,gjk.distance,hull,info,verts,ids,faces,map,horizon,stack,
-      vc,fc,hc,sc,contact,nullptr,nullptr,support_count,face_count);
+      vc,fc,hc,sc,contact,nullptr,nullptr,support_count,face_count,false);
   if (epa.status==1) {distance=flex_dd(0);return 1;}
   if (epa.status!=0) return -10-epa.status;
   distance=flex_dd_neg(epa.distance);wa=epa.witness_a;wb=epa.witness_b;
