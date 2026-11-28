@@ -574,3 +574,67 @@ def test_native_override_margin_gap_activates_positive_distance(pair_mode):
   assert contact.dist > 0
   assert contact.dist < .02
   assert not bool(contact.exclude)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.getenv("MUJOCO_METAL_RUN_GPU") != "1", reason="opt-in GPU")
+@pytest.mark.parametrize("custom", [False, True])
+def test_native_lifecycle_preserves_caller_capacity_limits(custom):
+  """A model rebuild must retain the caller's actual MPS resource envelope."""
+  from mujoco_metal.capacity import CapacityLimits
+  from mujoco_metal.simulation import MetalSimulation
+
+  limits = CapacityLimits(memory_budget_bytes=1 << 28) if custom else None
+  model = _contact_model("dynamic", 4, "elliptic")
+  sim = MetalSimulation(
+      model, batch_size=1, profile="integrated_euler_v1", limits=limits)
+  before_generation = sim.state.generation
+  before = sim.snapshot()
+  declared = limits if limits is not None else CapacityLimits()
+  assert sim.limits is limits
+  assert sim._coupled_constraints.limits == declared
+
+  changed = sim.model
+  _set_override(changed)
+  sim.apply_lifecycle(changed)
+  after = sim.snapshot()
+
+  assert sim.limits is limits
+  assert sim._coupled_constraints.limits == declared
+  assert after["model_fingerprint"] != before["model_fingerprint"]
+  assert sim.state.generation > before_generation
+  for field in ("qpos", "qvel", "qacc", "time", "status"):
+    np.testing.assert_array_equal(
+        getattr(after["device"], field), getattr(before["device"], field))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(os.getenv("MUJOCO_METAL_RUN_GPU") != "1", reason="opt-in GPU")
+def test_native_lifecycle_keeps_forward_stage_record_owner():
+  """Rebuilt stages remain bound to the live simulation and its state."""
+  from mujoco_metal.simulation import MetalSimulation
+
+  model = _contact_model("dynamic", 4, "elliptic")
+  sim = MetalSimulation(model, batch_size=1, profile="integrated_euler_v1")
+  previous = sim.prepare_forward_position()
+  changed = sim.model
+  _set_override(changed)
+  sim.apply_lifecycle(changed)
+  with pytest.raises(ValueError, match="stale"):
+    sim.prepare_forward_velocity(previous)
+
+  current = sim.prepare_forward_position()
+  assert current.owner is sim
+  assert current.state_bindings["qpos"] == "_qpos"
+  assert current.input_tensors["qpos"] is sim.state._qpos
+  sim.prepare_forward_velocity(current)
+  assert current.state_bindings["qvel"] == "_qvel"
+  assert current.input_tensors["qvel"] is sim.state._qvel
+  sim.prepare_forward_actuation(current)
+  sim.prepare_forward_acceleration(current)
+  result = sim.prepare_forward_constraint(current)
+  assert result["status"].cpu().tolist() == [0]
+  assert np.all(np.isfinite(result["qacc"].cpu().numpy()))
+  sim.reset()
+  with pytest.raises(ValueError, match="stale"):
+    sim.prepare_forward_velocity(current)

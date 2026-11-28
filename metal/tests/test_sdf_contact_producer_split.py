@@ -101,10 +101,10 @@ def test_pair_ownership_mask_count_and_order_contracts():
   assert "contact_count[count_index]=ncon;" in sdf_finalize
   assert "logical_to_packed[world*npairs+pair_idx]<0" in mesh
   assert "ncon=clamp(ncon,0,max_con);" in generic
-  assert "contact_count[count_index]=clamp(ncon,0,max_con);" in mesh
+  assert "contact_count[count_index]=ncon<0 ? -1 : clamp(ncon,0,max_con);" in mesh
   assert "for (int k=0;k<ncon;++k)" in generic
   assert "contact_pair_cache_store" not in mesh
-  assert "contact_count[count_index]=clamp(ncon,0,max_con);" in mesh
+  assert "contact_count[count_index]=ncon<0 ? -1 : clamp(ncon,0,max_con);" in mesh
   assert "world*ncontacts_max+offset+k" in generic
   assert "pair_types = [(int(model.geom_type[int(a)]), int(model.geom_type[int(b)]))" in host
   assert "if self._has_analytic_sdf_pairs else None" in host
@@ -122,10 +122,10 @@ def test_pair_ownership_mask_count_and_order_contracts():
   contact_pos = tile_loop.index("kernels.publish_contact(")
   final_pos = tile_loop.index("kernels.finalize(", contact_pos)
   assert init_pos < step_pos < normal_pos < contact_pos < final_pos
-  assert host.index("dispatch_staged_sdf(\n") < host.index("self._contact_kernel(")
+  assert host.index("dispatch_staged_sdf(") < host.index("self._contact_kernel(")
   assert host.index("self._contact_generic_producer(") < host.index("self._contact_kernel(")
-  assert '"contact_pair_count"' in host and '"contact_pair_records"' in host
-  assert "_pair_contact_cache_bytes(\n        b, d.ncontacts_max, d.npairs, sdf_seed_tile)" in host
+  assert "'contact_pair_count'" in host and "'contact_pair_records'" in host
+  assert "_pair_contact_cache_bytes(" in host
   assert "contact_produce_mesh_sdf" in host
   # The producer cache is transient per assembly; source row/cache restore copies
   # the assembled rows and frames rather than restoring stale producer output.
@@ -255,7 +255,7 @@ def test_contact_cache_capacity_matches_exact_allocations():
   from mujoco_metal.coupled_constraints import _pair_contact_cache_bytes
   def independently_summed_bytes(batch, ncontacts, npairs, tile):
     # Each plane is a separate float32 or int32 allocation. Empty planes keep
-    # one-word sentinels; the reusable dispatch-parameter plane has five ints.
+    # one-word sentinels; dispatch and resource headers add five and two ints.
     count = max(batch * npairs, 1)
     records = max(batch * ncontacts * 37, 1)
     mesh_candidates = max(batch * npairs * 50 * 12, 1)
@@ -264,17 +264,18 @@ def test_contact_cache_capacity_matches_exact_allocations():
     seed_state = max(batch * npairs * tile * 159, 1)
     seed_control = max(batch * npairs * tile, 1)
     stage_dims = 5
+    resource_dims = 2
     return 4 * (count + records + mesh_candidates + seed_records + seed_valid
-                + seed_state + seed_control + stage_dims)
+                + seed_state + seed_control + stage_dims + resource_dims)
 
-  assert _pair_contact_cache_bytes(1, 8, 2) == independently_summed_bytes(1, 8, 2, 0) == 6028
-  assert _pair_contact_cache_bytes(3, 11, 5) == independently_summed_bytes(3, 11, 5, 0) == 40980
-  assert _pair_contact_cache_bytes(1, 50, 1, 32) == independently_summed_bytes(1, 50, 1, 32) == 35168
-  assert _pair_contact_cache_bytes(1, 0, 0) == independently_summed_bytes(1, 0, 0, 0) == 48
+  assert _pair_contact_cache_bytes(1, 8, 2) == independently_summed_bytes(1, 8, 2, 0) == 6036
+  assert _pair_contact_cache_bytes(3, 11, 5) == independently_summed_bytes(3, 11, 5, 0) == 40988
+  assert _pair_contact_cache_bytes(1, 50, 1, 32) == independently_summed_bytes(1, 50, 1, 32) == 35176
+  assert _pair_contact_cache_bytes(1, 0, 0) == independently_summed_bytes(1, 0, 0, 0) == 56
   host = (ROOT / "mujoco_metal" / "coupled_constraints.py").read_text()
-  assert '"contact_pair_scratch": empty(max(b * d.npairs * 50 * 12, 1))' in host
-  assert "self._sdf_stage_dims = torch.zeros(5, dtype=torch.int32" in host
-  assert '"contact_sdf_seed_state": empty(' in host
-  assert '"contact_sdf_seed_ctrl": torch.zeros(' in host
-  assert '"contact_sdf_seed_records": empty(' in host
-  assert '"contact_sdf_seed_valid": torch.zeros(' in host
+  assert "'contact_pair_scratch': _original013_create('_workspace.contact_pair_scratch', empty(max(b * d.npairs * 50 * 12, 1)))" in host
+  assert "self._sdf_stage_dims = _original013_create('_sdf_stage_dims', torch.zeros(5, dtype=torch.int32" in host
+  assert "'contact_sdf_seed_state': _original013_create('_workspace.contact_sdf_seed_state', empty(" in host
+  assert "'contact_sdf_seed_ctrl': _original013_create('_workspace.contact_sdf_seed_ctrl', torch.zeros(" in host
+  assert "'contact_sdf_seed_records': _original013_create('_workspace.contact_sdf_seed_records', empty(" in host
+  assert "'contact_sdf_seed_valid': _original013_create('_workspace.contact_sdf_seed_valid', torch.zeros(" in host

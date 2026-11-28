@@ -1066,6 +1066,22 @@ def test_native_production_pcg_scale_witness():
       ([2.0, 0.0, 0.0, 4.0], [np.sqrt(2.0), 0.0, 0.0, 2.0],
        [2.0 ** 40, 2.0 ** -20], [0.0, 0.0],
        1e30, 1.0, True, [2.0 ** 39, 2.0 ** -22]),
+      # A recorded SDF-SDF RHS has a normal common scale and a subnormal
+      # component. Normalize its IEEE bits before division so FTZ cannot
+      # erase that finite component before the scaled Newton solve.
+      ([1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0],
+       [2.0 ** -62, np.array([1182758], dtype=np.uint32).view(np.float32)[0]],
+       [0.0, 0.0], 1e-8, 1.0, True,
+       [2.0 ** -62, np.array([1182758], dtype=np.uint32).view(np.float32)[0]]),
+      # All-subnormal input is not an exactly zero equation. This common
+      # scale is outside the bounded solver domain and must fail explicitly.
+      ([1.0], [1.0], [1e-39], [0.0],
+       1e-8, 1.0, False, [0.0]),
+      # A nonzero word that cannot survive normalized coordinates must also
+      # fail, rather than select the legacy path and silently drop the word.
+      ([1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0],
+       [1.0, np.array([1], dtype=np.uint32).view(np.float32)[0]], [0.0, 0.0],
+       1e-8, 1.0, False, [0.0, 0.0]),
       # Exact output is outside float32; the solve must report failure.
       ([2.0 ** -100], [2.0 ** -50], [2.0 ** 100], [0.0],
        1e30, 1.0, False, [0.0]),

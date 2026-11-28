@@ -610,10 +610,10 @@ def test_both_rigid_sdf_descenders_preserve_rejected_trial_source_contract():
   inline = _source_function(source, "inline SdfWide sdf_descend(")
   staged = _source_function(source, "inline void sdf_stage_line_search(")
   assert "if (sdf_jet_gt(accepted_dist, dist0)) {\n      // Pinned stepGradient" in inline
-  assert "return sjwide_value(accepted_dist);" in inline
+  assert "return sdf_nf_jet_value(accepted_dist);" in inline
   assert "x = x0;" not in inline
   assert "bool increased = sdf_jet_gt(accepted_dist, dist0);" in staged
-  assert "SdfWide dist = sjwide_value(accepted_dist);" in staged
+  assert "SdfWide dist = sdf_nf_jet_value(accepted_dist);" in staged
   assert "if (increased) x = x0;" not in staged
   positions = {("_contact_sdf_seed_init", 2, 0): 0,
                ("_contact_sdf_line_search", 2, 5): 12}
@@ -660,9 +660,7 @@ def test_native_staged_sdf_matches_pinned_per_seed_source_trace(name):
   control_warm = _snapshot_available_tensors(
       control, ("_warmstart", "_qacc_warmstart"))
   control_solver_warm = control._coupled_constraints.get_warmstart()
-  captures, pending_epoch = _capture_staged_workspace(sim)
   system = sim.assembled_system(recompute=True)
-  assert pending_epoch() is None, (name, "incomplete producer epoch")
   state_after = _snapshot_available_tensors(sim.state, state_names)
   sim_after = _snapshot_available_tensors(
       sim, ("_warmstart", "_qacc_warmstart"))
@@ -698,4 +696,9 @@ def test_native_staged_sdf_matches_pinned_per_seed_source_trace(name):
       system["contact_distance"][0].detach().cpu().numpy()[mask],
       system["contact_normal"][0].detach().cpu().numpy()[mask],
       system["contact_position"][0].detach().cpu().numpy()[mask])]
+  captures, pending_epoch = _capture_staged_workspace(sim)
+  dynamics = sim._smooth.run_device(sim._state._qpos, sim._state._qvel)
+  sim._coupled_constraints.generate_candidates(dynamics["poses"],
+                                               sim._state._qvel)
+  assert pending_epoch() is None, (name, "incomplete producer epoch")
   _compare_trace(name, reference, captures, native_contacts, input_digest)

@@ -9,8 +9,10 @@ float32/64 boundary, shifting index order). Mesh-SDF uses the pinned compiled
 mesh BVH and is exercised by a native witness test. Bundled plugin SDFs use
 their registered analytic distance/gradient callback with compact high/low
 attribute records. Initpoint budgets follow the pinned source loop; output
-capacity is separately capped at mjMAXCONPAIR (50). Plane-SDF and hfield-SDF
-reserve zero slots. Margin is qualified at 0 only (pinned ignores it too).
+capacity is separately capped at mjMAXCONPAIR (50). Plane-SDF reserves three
+manifold slots (zero Halton descent seeds); hfield-SDF reserves zero slots
+(unsupported in pinned 3.10.0). Pair/geom margin and gap follow the pinned
+collision inclusion contract.
 """
 
 import os
@@ -544,12 +546,12 @@ def test_sdf_stage_step_gradient_preserves_source_checks_and_trial_value():
       "// SDF-vs-(analytic|SDF) narrow phase", 1)[0]
   assert scalar_step.count("sdf_obj_pair_jet_dist(") == 2  # dist0 + trial
   assert "x = x0;\n      return sjwide_value(dist0);" not in scalar_step
-  assert "return sjwide_value(accepted_dist);" in scalar_step
+  assert "return sdf_nf_jet_value(accepted_dist);" in scalar_step
   staged_step = shader.split("inline void sdf_stage_line_search(", 1)[1].split(
       "inline void sdf_stage_publish(", 1)[0]
   assert staged_step.count("sdf_obj_pair_jet_dist(") == 1  # trial only
   assert "if (increased) x = x0;" not in staged_step
-  assert "SdfWide dist = sjwide_value(accepted_dist);" in staged_step
+  assert "SdfWide dist = sdf_nf_jet_value(accepted_dist);" in staged_step
 
 
 def test_mesh_frank_wolfe_preserves_source_order_cpu():
@@ -569,11 +571,11 @@ def test_mesh_frank_wolfe_preserves_source_order_cpu():
   grad = shader.split("SdfJet gradient[3] = {sj(0.0f), sj(0.0f), sj(0.0f)};",
                       1)[1].split("return {float3(gradient[0].v", 1)[0]
   assert "for (int i = 0; i < 8; ++i)" in grad
-  assert "gradient[0] = sjfma(dx, coeff, gradient[0]);" in grad
+  assert "gradient[0] = sdf_nf_jet_fma(dx, coeff, gradient[0]);" in grad
   assert "lane[" not in grad
-  for tag in ("sdf_mesh_face_candidates(",
-              "sdf_mesh_face_candidates_cached("):
-      body = shader.split("inline void " + tag, 1)[1].split("\n}\n", 1)[0]
+  for sig in ("inline void sdf_mesh_face_candidates(",
+              "inline bool sdf_mesh_face_candidates_cached("):
+      body = shader.split(sig, 1)[1].split("\n}\n", 1)[0]
       assert "sdf_mesh_pair_fma_scaled(t1,b,u)" in body
       assert "sdf_mesh_pair_fma_scaled(t2,c,v)" in body
 

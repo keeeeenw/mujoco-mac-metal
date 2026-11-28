@@ -68,11 +68,13 @@ def test_sdf_stage_workspace_is_bounded_and_all_seeds_are_host_dispatched():
     seed_state = max(batch * npairs * tile * 159, 1)
     seed_control = max(batch * npairs * tile, 1)
     stage_dims = 5
+    resource_dims = 2
     return 4 * (count + records + mesh_candidates + seed_records
-                + seed_valid + seed_state + seed_control + stage_dims)
-  assert _pair_contact_cache_bytes(1, 50, 1, 32) == 35168
-  assert independently_summed_bytes(1, 50, 1, 32) == 35168
-  assert _pair_contact_cache_bytes(1, 0, 0, 0) == 48
+                + seed_valid + seed_state + seed_control + stage_dims
+                + resource_dims)
+  assert _pair_contact_cache_bytes(1, 50, 1, 32) == 35176
+  assert independently_summed_bytes(1, 50, 1, 32) == 35176
+  assert _pair_contact_cache_bytes(1, 0, 0, 0) == 56
 
 
 def test_cpu_active_51_seed_pair_gets_50_output_slots():
