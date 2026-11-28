@@ -1,13 +1,14 @@
 # Development milestone status
 
-The source backend is experimental. **9 of the 16 milestones 005–020 are accepted: 005 (classification/support
+The source backend is experimental. **10 of the 16 milestones 005–020 are accepted: 005 (classification/support
 contract), 006 (state/model lifecycle), 007 (built-in actuation and rigid
 transmissions), 008 (spatial tendon mechanics under the admitted-model and
 integrated Euler contracts), 009 (rigid constraints and mixed composition),
 010 (analytic collision families), 011 (compiled convex mesh contact and asset semantics),
-012 (rigid heightfield contact and terrain composition), and 013 (signed-distance
-collision across compiled octrees, five bundled SDF providers and all eight rigid partners).**
-Milestones 014–020 remain open; acceptance of state ownership does not qualify
+012 (rigid heightfield contact and terrain composition), 013 (signed-distance
+collision across compiled octrees, five bundled SDF providers and all eight rigid partners),
+and 014 (constraint solvers, cones, warm starts, exact impedance, no-slip and island options).**
+Milestones 015–020 remain open; acceptance of state ownership does not qualify
 their remaining numerical feature compositions. Earlier bounded profiles and selected
 native fixtures have passed independent checks.
 
@@ -22,7 +23,7 @@ native fixtures have passed independent checks.
 | 011 | Mesh collisions | Qualified: seven pinned mesh families, actual OBJ/STL frames and hull graphs, both cones/orders, material/impact/history/failure/full replay and original assembly/GIF/Mac viewer |
 | 012 | Heightfields | Qualified: six rigid partners, actual geom orders/body frames/cones/CCD options, strict geometry/full-mass forces, lifecycle/query/fault contracts, original rover/replays/GIF/native Mac viewer; accepted shared reference convention |
 | 013 | SDF collisions | Qualified: plugin-free octrees + five bundled SDF providers, all eight rigid partners in both orders/frames, seam/singularity neighborhoods, Mesh-SDF BVH/Frank-Wolfe, Plane-SDF 3-slot manifold, HField-SDF unsupported boundary, full-mass forces, true MPS fault/repair contracts, and complete 900-step chute/replays/1x overlay GIF/bounded Mac viewer |
-| 014 | Solvers | Selected Newton, warm-start and coupled regressions pass; full solver-option matrix open |
+| 014 | Solvers | Qualified: complete 24-case PGS/CG/Newton × pyramidal/elliptic × condim 1/3/4/6 matrix, noslip across all three solvers, mjENBL_DIAGEXACT across dense/component routes and prepared/inverse stages, mjSTATE_WARMSTART/mjDSBL_WARMSTART, mjDSBL_ISLAND multi-world parity, 0/1-iteration budgets, and 700-step friction carousel/loaded replay/1x GIF |
 | 015 | Integrators and forces | Euler/RK4/implicit paths and derivatives implemented; full force/contact/material matrix open |
 | 016 | Sensors and queries | Expanded native stages and queries implemented; complete timing/history/frame matrix open |
 | 017 | Capacity, sparse execution and sleep | Model-derived storage and larger profiles implemented; all-boundary/native composition gate open |

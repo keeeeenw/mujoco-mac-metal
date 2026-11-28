@@ -454,7 +454,8 @@ class MetalFlex:
         self._stretch_vertex_host = tuple(stretch_vertex_host)
         self._material_dummy_i = _original013_create('_material_dummy_i', torch.zeros(1, dtype=torch.int32, device=self._device))
         self._material_dummy_f = _original013_create('_material_dummy_f', torch.zeros(1, dtype=torch.float32, device=self._device))
-        self._material_shader = torch.mps.compile_shader(_MATERIAL_SHADER.read_text()) if self._device.type == 'mps' and (self._stretch_count or np.any(d.interp != 0) or d.nflexedge or d.nflexvert or len(d.nodebodyid)) else None
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._material_shader = compile_metal_shader(_MATERIAL_SHADER.read_text(), torch) if self._device.type == 'mps' and (self._stretch_count or np.any(d.interp != 0) or d.nflexedge or d.nflexvert or len(d.nodebodyid)) else None
         bend_vertex, bend_data, bend_damping = ([], [], [])
         bend_dofadr, bend_dofnum = ([], [])
         for f in range(d.nflex):
@@ -488,12 +489,12 @@ class MetalFlex:
         self._bend_dofnum = _original013_create('_bend_dofnum', static_tensor(bend_dofnum, (self._bend_count, 4), torch.int32))
         self._bend_dofadr_host = tuple((tuple(map(int, row)) for row in bend_dofadr))
         self._bend_dofnum_host = tuple((tuple(map(int, row)) for row in bend_dofnum))
-        self._bend_shader = torch.mps.compile_shader(_MATERIAL_SHADER.read_text()) if self._device.type == 'mps' and self._bend_count else None
+        self._bend_shader = compile_metal_shader(_MATERIAL_SHADER.read_text(), torch) if self._device.type == 'mps' and self._bend_count else None
         self._edge_operator_shader = self._material_shader
         if self._edge_operator_shader is None:
             self._edge_operator_shader = self._bend_shader
         if self._edge_operator_shader is None and self._device.type == 'mps' and d.nflexedge:
-            self._edge_operator_shader = torch.mps.compile_shader(_MATERIAL_SHADER.read_text())
+            self._edge_operator_shader = compile_metal_shader(_MATERIAL_SHADER.read_text(), torch)
         interp_nodes, interp_matrix, interp_grad, interp_npe, interp_axes = ([], [], [], [], [])
         interp_damping, interp_owner = ([], [])
         shell_face_nodes, shell_face_axes, shell_face_order = ([], [], [])

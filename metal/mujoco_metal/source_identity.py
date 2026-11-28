@@ -38,3 +38,14 @@ def producing_source_seal():
 def construction_source():
     from .operation_source_plans import make_original013_constructor_source
     return make_original013_constructor_source(producing_source_seal())
+
+
+@lru_cache(maxsize=128)
+def _compile_shader_cached(compiler, source: str):
+    return compiler(source)
+
+
+def compile_metal_shader(source: str, torch_module=None):
+    if torch_module is None:
+        import torch as torch_module
+    return _compile_shader_cached(torch_module.mps.compile_shader, source)

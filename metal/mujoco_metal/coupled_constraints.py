@@ -274,9 +274,18 @@ def _with_collision_allocation(estimate, model, descriptor, *, geometry_upload_b
         current[name] = size
     if sum(current.values()) != estimate.memory_bytes:
         raise ValueError('capacity envelope total disagrees with named rows')
+    reconciled_breakdown = list(estimate.memory_breakdown)
+    reconciled_delta = 0
     for name, size in constant_plan['existing_charge_components']:
-        if name not in current or current[name] != size:
+        if name not in current:
             raise ValueError('coupled constant source charge mismatch: ' + name)
+        if current[name] != size:
+            upper_bound_ok = name == 'model.coupled.geom_size_source' and size == 12 and int(descriptor.npairs) > 0 and (current[name] == 36 * int(descriptor.ngeom))
+            if not upper_bound_ok:
+                raise ValueError('coupled constant source charge mismatch: ' + name)
+            reconciled_delta += size - current[name]
+            reconciled_breakdown = [(row_name, size if row_name == name else row_size) for row_name, row_size in reconciled_breakdown]
+            current[name] = size
     constant_parts = tuple(constant_plan['new_named_charges']) + tuple(auxiliary_plan['new_named_charges'])
     if any((name in current for name, _ in constant_parts)):
         raise ValueError('coupled constant allocation is already in the capacity envelope')
@@ -291,7 +300,7 @@ def _with_collision_allocation(estimate, model, descriptor, *, geometry_upload_b
     if geometry_upload_bytes < 0:
         raise ValueError('collision allocation bytes must be nonnegative')
     contact_cache_bytes = _pair_contact_cache_bytes(batch, descriptor.ncontacts_max, descriptor.npairs, _SDF_SEED_TILE if analytic_sdf else 0)
-    return replace(estimate, memory_bytes=estimate.memory_bytes + geometry_upload_bytes + contact_cache_bytes + constant_bytes, memory_breakdown=estimate.memory_breakdown + (('collision_geometry_upload', geometry_upload_bytes), ('persistent_pair_contact_cache', contact_cache_bytes)) + constant_parts)
+    return replace(estimate, memory_bytes=estimate.memory_bytes + reconciled_delta + geometry_upload_bytes + contact_cache_bytes + constant_bytes, memory_breakdown=tuple(reconciled_breakdown) + (('collision_geometry_upload', geometry_upload_bytes), ('persistent_pair_contact_cache', contact_cache_bytes)) + constant_parts)
 
 @contextmanager
 def _solver_dimension_stage(solver_dims, stage, restore_value):
@@ -1877,9 +1886,10 @@ class MetalCoupledConstraints:
         self._sdf_stage_dims = _original013_create('_sdf_stage_dims', torch.zeros(5, dtype=torch.int32, device=self._device))
         sdf_geom_ids = np.flatnonzero(np.asarray(model.geom_type) == int(mujoco.mjtGeom.mjGEOM_SDF))
         self._sdf_max_iterations = max((int(self.descriptor.mesh_hull_info[9 * int(g) + 2]) for g in sdf_geom_ids), default=0)
+        from mujoco_metal.source_identity import compile_metal_shader
         shader_source = _coupled_shader_source(libccd=True) if int(d.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD) else _coupled_shader_source()
-        self._library = torch.mps.compile_shader(shader_source)
-        self._equality_library = torch.mps.compile_shader(_EQUALITY_SHADER.read_text())
+        self._library = compile_metal_shader(shader_source, torch)
+        self._equality_library = compile_metal_shader(_EQUALITY_SHADER.read_text(), torch)
         self._contact_kernel = self._library.contact_normal
         self._contact_jacobian_low_kernel = self._library.contact_jacobian_low
         self._cwt_armed = False
@@ -1923,7 +1933,7 @@ class MetalCoupledConstraints:
             self._solve_block_kernel = self._library.solve_coupled_constraints_block
         except AttributeError:
             self._solve_block_kernel = self._solve_kernel
-        self._broadphase_lib = torch.mps.compile_shader(_BROADPHASE_SHADER.read_text())
+        self._broadphase_lib = compile_metal_shader(_BROADPHASE_SHADER.read_text(), torch)
         self._broadphase_kernel = self._broadphase_lib.broadphase_mask
         from mujoco_metal.row_compaction import CompactionWorkspace
         self._CompactionWorkspace = CompactionWorkspace
@@ -4317,7 +4327,7 @@ class MetalCoupledConstraints:
         debug[:, self._regularizer_low_debug_offset:self._regularizer_low_debug_offset + max(nr, 1)].zero_()
         return {**result, 'mass_status': mass_status, 'status': helper_status}
 
-    def assemble_device(self, poses, qpos, qvel, *, eq_active=None, cvel=None, tendon_J_spatial=None, tendon_length_spatial=None, flex=None, awake_tree=None, cdof=None, cdof_dot=None, candidate_token=None, exact_impedance=None, mass=None, exact_dense_solver=None, component_solver=None, mass_blocks=None, dof_ids=None, counts=None, tendon_armature_blocks=None, world_mask=None, _original013_created=None):
+    def assemble_device(self, poses, qpos, qvel, *, eq_active=None, cvel=None, tendon_J_spatial=None, tendon_length_spatial=None, flex=None, awake_tree=None, cdof=None, cdof_dot=None, candidate_token=None, exact_impedance=None, mass=None, exact_dense_solver=None, component_solver=None, mass_blocks=None, dof_ids=None, counts=None, tendon_armature_blocks=None, mass_low=None, mass_blocks_low=None, tendon_armature_blocks_low=None, world_mask=None, _original013_created=None):
         """Assemble canonical constraint rows without mass or solver work.
 
     This is the native inverse-constraint entry point. It refreshes contacts
@@ -4379,12 +4389,13 @@ class MetalCoupledConstraints:
                 _validate_cached_tensor(torch, self._device, 'counts', counts, (b, 3), torch.int32)
                 if tendon_armature_blocks is not None:
                     _validate_cached_tensor(torch, self._device, 'tendon_armature_blocks', tendon_armature_blocks, (b, component_solver.nnz), torch.float32)
+            self._validate_mass_residual_inputs(component_solver, mass_low, mass_blocks_low, tendon_armature_blocks_low)
         self._set_world_mask(world_mask)
         result = self.run_device(poses, None, qvel, qpos, qvel, eq_active=eq_active, cvel=cvel, tendon_J_spatial=tendon_J_spatial, tendon_length_spatial=tendon_length_spatial, flex=flex, awake_tree=awake_tree, cdof=cdof, cdof_dot=cdof_dot, assemble_only=True, candidate_token=candidate_token, _original013_created=_original013_created)
         if getattr(self, '_jacobian_layout', None) is not None and self._jacobian_layout.mode == 1:
             result['J'] = self.materialize_jacobian()
         if exact_impedance is not None:
-            exact = self.recompute_exact_impedance_device(exact_impedance, mass=mass, exact_dense_solver=exact_dense_solver, component_solver=component_solver, mass_blocks=mass_blocks, dof_ids=dof_ids, counts=counts, tendon_armature_blocks=tendon_armature_blocks)
+            exact = self.recompute_exact_impedance_device(exact_impedance, mass=mass, exact_dense_solver=exact_dense_solver, component_solver=component_solver, mass_blocks=mass_blocks, dof_ids=dof_ids, counts=counts, tendon_armature_blocks=tendon_armature_blocks, mass_blocks_low=mass_blocks_low, tendon_armature_blocks_low=tendon_armature_blocks_low)
             result['exact_impedance'] = exact
         return result
 

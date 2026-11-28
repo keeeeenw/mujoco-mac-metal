@@ -19,7 +19,13 @@ _AUTO_SENSOR_QACC_LOW = object()
 
 def _original013_forward_result(scope, sim, record, result):
     """Source-only weak publication; preserve the original returned object."""
-    scope._ledger._plan_source.publish_original013_forward(scope,sim,record,result)
+    if scope is None or getattr(scope, '_ledger', None) is None:
+        return result
+    from mujoco_metal.operation_source_plans import SourcePlanIncomplete
+    try:
+        scope._ledger._plan_source.publish_original013_forward(scope,sim,record,result)
+    except SourcePlanIncomplete:
+        scope._detach_incomplete()
     return result
 
 def _original013_cached_generation_equal(generation, current_generation, scope):
@@ -29,7 +35,7 @@ def _original013_cached_generation_equal(generation, current_generation, scope):
     additional read, wait, numerical comparison, or queue retirement occurs.
     """
     result = generation == current_generation
-    if scope is None or type(result) is bool:
+    if scope is None or getattr(scope, '_ledger', None) is None or type(result) is bool:
         return result
     return scope.created('borrowed_cached_generation_equal', result)
 
@@ -42,7 +48,7 @@ def _original013_scalar_item(value, scope, role):
     """
     after = result = None
     try:
-        if scope is None:
+        if scope is None or getattr(scope, '_ledger', None) is None:
             return value.item()
         after = scope.scalar_entry_completion(value, role)
         result = value.item()
@@ -3153,7 +3159,7 @@ class MetalSimulation:
                     if self._contact is not None or self._joint_constraints is not None:
                         raise NotImplementedError('split POS is unavailable for legacy constraint builders')
                     _ten_j, _ten_l = self._spatial_for_coupled(zero_qvel, dynamics['poses'])
-                    assembled_rows = self._coupled_constraints.assemble_device(dict(dynamics['poses'], root_com=dynamics['root_com']), qpos, zero_qvel, eq_active=getattr(state, '_eq_active', None), cvel=dynamics['cvel'], cdof=dynamics['cdof'], cdof_dot=dynamics['cdof_dot'], tendon_J_spatial=_ten_j, tendon_length_spatial=_ten_l, flex=self._flex, awake_tree=tree_awake, candidate_token=candidate_token, exact_impedance=self._constraint_impedance, mass=None if self._component_mass_enabled else dynamics.get('mass_matrix'), exact_dense_solver=self._exact_impedance_dense_solver, component_solver=self._component_solver if self._component_mass_enabled else None, mass_blocks=dynamics.get('mass_blocks') if self._component_mass_enabled else None, dof_ids=awake_lists['dof_ids'] if self._component_mass_enabled and awake_lists is not None else None, counts=awake_lists['counts'] if self._component_mass_enabled and awake_lists is not None else None, tendon_armature_blocks=dynamics.get('tendon_armature_blocks') if self._component_mass_enabled else None, _original013_created=_r013.created)
+                    assembled_rows = self._coupled_constraints.assemble_device(dict(dynamics['poses'], root_com=dynamics['root_com']), qpos, zero_qvel, eq_active=getattr(state, '_eq_active', None), cvel=dynamics['cvel'], cdof=dynamics['cdof'], cdof_dot=dynamics['cdof_dot'], tendon_J_spatial=_ten_j, tendon_length_spatial=_ten_l, flex=self._flex, awake_tree=tree_awake, candidate_token=candidate_token, exact_impedance=self._constraint_impedance, mass=None if self._component_mass_enabled else dynamics.get('mass_matrix'), exact_dense_solver=self._exact_impedance_dense_solver, component_solver=self._component_solver if self._component_mass_enabled else None, mass_blocks=dynamics.get('mass_blocks') if self._component_mass_enabled else None, dof_ids=awake_lists['dof_ids'] if self._component_mass_enabled and awake_lists is not None else None, counts=awake_lists['counts'] if self._component_mass_enabled and awake_lists is not None else None, tendon_armature_blocks=dynamics.get('tendon_armature_blocks') if self._component_mass_enabled else None, mass_low=None if self._component_mass_enabled else dynamics.get('mass_matrix_low'), mass_blocks_low=dynamics.get('mass_blocks_low') if self._component_mass_enabled else None, tendon_armature_blocks_low=dynamics.get('tendon_armature_blocks_low') if self._component_mass_enabled else None, _original013_created=_r013.created)
                     _r013.created('forward.position.J', assembled_rows['J'])
                     exact = assembled_rows.get('exact_impedance')
                     if exact is not None:
@@ -3669,7 +3675,7 @@ class MetalSimulation:
                     qacc_low = self._component_solution_low_vector
                 else:
                     retained_qacc = state._qacc if awake_lists is not None else None
-                    qacc, qacc_low, status = self._solver.run_pair_device(dynamics['mass_matrix'], rhs, rhs_low, awake_lists=awake_lists, retained=retained_qacc, retained_low=self._qacc_low_for_sensor(retained_qacc) if retained_qacc is not None else None, world_mask=world_mask_i32)
+                    qacc, qacc_low, status = self._solver.run_pair_device(dynamics['mass_matrix'], rhs, rhs_low, awake_lists=awake_lists, retained=retained_qacc, retained_low=(self._qacc_low_for_sensor(retained_qacc) if retained_qacc is not None else None), world_mask=world_mask_i32, mass_low=dynamics.get('mass_matrix_low'))
                 if velocity['status'] is not None:
                     status = torch.where(velocity['status'] == 0, status, velocity['status'])
                 if actuation.get('status') is not None:
@@ -3709,7 +3715,7 @@ class MetalSimulation:
                 if self._coupled_constraints is None:
                     result = self._run_legacy_constraint_stage(record, position, velocity, acceleration)
                 else:
-                    coupled = self._coupled_constraints.run_velocity_device(context['coupled'], velocity['dynamics']['poses'], None if self._component_mass_enabled else velocity['dynamics']['mass_matrix'], acceleration['qfrc_smooth'], record.qpos, velocity['qvel'], eq_active=getattr(state, '_eq_active', None), cvel=velocity['dynamics']['cvel'], tendon_J_spatial=self._spatial_kin['jacobian'] if self._spatial_tendons is not None else None, tendon_length_spatial=self._spatial_kin['length'] if self._spatial_tendons is not None else None, flex=self._flex, qacc_warmstart=state._qacc_warmstart, awake_tree=getattr(getattr(self, '_sleep_schedule', None), 'tree_awake', None), component_solver=self._component_solver if self._component_mass_enabled else None, mass_blocks=velocity['dynamics'].get('mass_blocks') if self._component_mass_enabled else None, tendon_armature_blocks=velocity['dynamics'].get('tendon_armature_blocks') if self._component_mass_enabled else None, awake_dof_ids=position['awake_lists']['dof_ids'] if self._component_mass_enabled else None, awake_counts=position['awake_lists']['counts'] if self._component_mass_enabled else None, cdof=velocity['dynamics']['cdof'], cdof_dot=velocity['dynamics']['cdof_dot'], qacc_smooth=acceleration['qacc_smooth'], qacc_smooth_low=acceleration.get('qacc_low'), mass_low=None if self._component_mass_enabled else velocity['dynamics'].get('mass_matrix_low'), mass_blocks_low=velocity['dynamics'].get('mass_blocks_low') if self._component_mass_enabled else None, world_mask=world_mask_i32, exact_impedance=self._constraint_impedance, exact_dense_solver=self._exact_impedance_dense_solver)
+                    coupled = self._coupled_constraints.run_velocity_device(context['coupled'], velocity['dynamics']['poses'], None if self._component_mass_enabled else velocity['dynamics']['mass_matrix'], acceleration['qfrc_smooth'], record.qpos, velocity['qvel'], eq_active=getattr(state, '_eq_active', None), cvel=velocity['dynamics']['cvel'], tendon_J_spatial=self._spatial_kin['jacobian'] if self._spatial_tendons is not None else None, tendon_length_spatial=self._spatial_kin['length'] if self._spatial_tendons is not None else None, flex=self._flex, qacc_warmstart=state._qacc_warmstart, awake_tree=getattr(getattr(self, '_sleep_schedule', None), 'tree_awake', None), component_solver=self._component_solver if self._component_mass_enabled else None, mass_blocks=velocity['dynamics'].get('mass_blocks') if self._component_mass_enabled else None, tendon_armature_blocks=velocity['dynamics'].get('tendon_armature_blocks') if self._component_mass_enabled else None, awake_dof_ids=position['awake_lists']['dof_ids'] if self._component_mass_enabled else None, awake_counts=position['awake_lists']['counts'] if self._component_mass_enabled else None, cdof=velocity['dynamics']['cdof'], cdof_dot=velocity['dynamics']['cdof_dot'], qacc_smooth=acceleration['qacc_smooth'], qacc_smooth_low=acceleration.get('qacc_low'), mass_low=None if self._component_mass_enabled else velocity['dynamics'].get('mass_matrix_low'), mass_blocks_low=velocity['dynamics'].get('mass_blocks_low') if self._component_mass_enabled else None, tendon_armature_blocks_low=velocity['dynamics'].get('tendon_armature_blocks_low') if self._component_mass_enabled else None, world_mask=world_mask_i32, exact_impedance=self._constraint_impedance, exact_dense_solver=self._exact_impedance_dense_solver)
                     self._original013_coupled_result_births(coupled, _r013.created)
                     status = state._torch.where(acceleration['status'] == 0, coupled['status'], acceleration['status'])
                     result = dict(coupled)
@@ -4528,7 +4534,7 @@ class MetalSimulation:
             qacc_low = self._component_solution_low_vector
         else:
             retained_qacc = self._state._qacc if awake_lists is not None else None
-            acceleration, qacc_low, status = self._solver.run_pair_device(dynamics['mass_matrix'], self._rhs, self._rhs_low, awake_lists=awake_lists, retained=retained_qacc, retained_low=self._qacc_low_for_sensor(retained_qacc) if retained_qacc is not None else None, world_mask=world_mask_i32)
+            acceleration, qacc_low, status = self._solver.run_pair_device(dynamics['mass_matrix'], self._rhs, self._rhs_low, awake_lists=awake_lists, retained=retained_qacc, retained_low=(self._qacc_low_for_sensor(retained_qacc) if retained_qacc is not None else None), world_mask=world_mask_i32, mass_low=dynamics.get('mass_matrix_low'))
         if capture_fwdinv:
             qacc_smooth_for_compare = acceleration.clone()
             qfrc_smooth_for_compare = self._rhs.clone()

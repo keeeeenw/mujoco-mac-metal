@@ -1250,8 +1250,13 @@ def mj_geomDistance(sim, geom1, geom2, distmax, *, dynamics=None):
                     peak = _owned_native_backing_bytes(sim) + 44 * sim.batch_size
                     if peak > limits.memory_budget_bytes:
                         raise CapacityOverflow(f'geometry-distance output peak {peak} bytes exceeds budget {limits.memory_budget_bytes}')
-                    from .query_cache_sources import publish_geometry_distance_cache
-                    publish_geometry_distance_cache(_r013, sim, cache_miss=cache_miss)
+                    if getattr(_r013, '_ledger', None) is not None:
+                        from .operation_source_plans import SourcePlanIncomplete
+                        from .query_cache_sources import publish_geometry_distance_cache
+                        try:
+                            publish_geometry_distance_cache(_r013, sim, cache_miss=cache_miss)
+                        except SourcePlanIncomplete:
+                            _r013._detach_incomplete()
                     result = program.run(sim, dynamics, _original013_created=_r013.created)
                     _r013.transfer('geometry_distance_query.output', tuple(result.values()))
                     return result

@@ -1,11 +1,11 @@
 # Copyright 2026 The MuJoCo Metal contributors
 # Licensed under the Apache License, Version 2.0.
-"""Friction carousel: stacked boxes ride a turntable through grip stations.
+"""Friction carousel: stacked boxes and a low-grip sphere ride a turntable.
 
 A motor-driven turntable (hinge + velocity servo, constant yaw rate) carries
-a stacked pair on its high-grip half and a single box on its low-grip half
-(different floor materials). The high-grip stack sticks and rides around;
-the low-grip box slips and spins relative to the platform. Slip speed (each
+a stacked box pair on its high-grip half and a single sphere on its low-grip
+half (different floor materials). The high-grip stack sticks and rides around;
+the low-grip sphere slips, spins, and rolls off the platform. Slip speed (each
 rider vs platform surface) and stack gap are overlaid live.
 (A mocap-driven platform was tried first: MuJoCo exposes no mocap surface
 velocity to contacts, so kinematic platforms transmit no drag on either
@@ -33,8 +33,8 @@ def _load_model():
   model = mujoco.MjModel.from_xml_path(str(model_path))
   if model.nq != 22 or model.nv != 19 or model.nu != 1:
     raise RuntimeError(
-        f"Expected hinge + 3 free boxes + motor (22q/19v/1u), got "
-        f"{model.nq}q/{model.nv}v/{model.nu}u")
+        f"Expected hinge + 2 free boxes + 1 free sphere + motor (22q/19v/1u), "
+        f"got {model.nq}q/{model.nv}v/{model.nu}u")
   return model
 
 

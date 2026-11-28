@@ -191,6 +191,12 @@ inline DensePair dense_pair_mul(float a, DensePair b) {
   return dense_pair_normalize(product, error);
 }
 
+inline DensePair dense_pair_mul_pair(DensePair a, DensePair b) {
+  float product = a.hi * b.hi;
+  float error = fma(a.hi, b.hi, -product) + a.hi * b.lo + a.lo * b.hi + a.lo * b.lo;
+  return dense_pair_normalize(product, error);
+}
+
 inline DensePair dense_pair_div(DensePair a, float b) {
   float quotient = a.hi / b;
   float residual = fma(-quotient, b, a.hi) + a.lo;
@@ -246,9 +252,11 @@ kernel void dense_spd_solve_pair(
     device int* status [[buffer(11)]],
     constant int* dims [[buffer(12)]],
     device const int* world_mask [[buffer(13)]],
+    device const float* mass_low [[buffer(14)]],
     uint world [[thread_position_in_grid]]) {
   uint nv = uint(dims[0]), batch = uint(dims[1]);
-  bool packed_ids = dims[2] != 0;
+  bool packed_ids = (dims[2] & 1) != 0;
+  bool use_mass_low = (dims[2] & 2) != 0;
   bool use_retained = dims[3] != 0;
   if (world >= batch || world_mask[world] == 0) return;
   uint count = packed_ids ? uint(awake_counts[world * 3 + 2]) : nv;
@@ -291,7 +299,8 @@ kernel void dense_spd_solve_pair(
       uint j = packed_ids ? uint(dof_ids[dof_base + col]) : col;
       if (j >= nv) { failed = 1; break; }
       float value = mass[mass_base + i * nv + j];
-      if (!finite_float(value)) { failed = 1; break; }
+      float value_low = use_mass_low ? mass_low[mass_base + i * nv + j] : 0.0f;
+      if (!finite_float(value) || !finite_float(value_low)) { failed = 1; break; }
       scale = max(scale, abs(value));
       factor[mass_base + row * nv + col] = value;
     }
@@ -366,7 +375,9 @@ kernel void dense_spd_solve_pair(
     DensePair product = {0.0f, 0.0f};
     for (uint col = 0; col < count; ++col) {
       uint j = packed_ids ? uint(dof_ids[dof_base + col]) : col;
-      DensePair term = dense_pair_mul(mass[mass_base + i * nv + j],
+      DensePair term = dense_pair_mul_pair(
+          {mass[mass_base + i * nv + j],
+           use_mass_low ? mass_low[mass_base + i * nv + j] : 0.0f},
           {solution_hi[vec_base + j], solution_lo[vec_base + j]});
       product = dense_pair_add(product, term);
     }

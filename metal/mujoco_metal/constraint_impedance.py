@@ -217,7 +217,8 @@ class MetalConstraintImpedance:
         import torch
         self._torch = torch
         self._device = torch.device('mps')
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._row_dims = _original013_create('_row_dims', torch.tensor([self.batch_size, self.row_capacity, self.dof_capacity, 0, 0, 0], dtype=torch.int32, device=self._device))
         self._cone_dims = _original013_create('_cone_dims', torch.tensor([self.batch_size, self.row_capacity, self.cone_capacity, 0], dtype=torch.int32, device=self._device))
         self._pack_dims = _original013_create('_pack_dims', torch.tensor([self.batch_size, self.row_capacity, self.dof_capacity, self.row_capacity + 1, 0], dtype=torch.int32, device=self._device))

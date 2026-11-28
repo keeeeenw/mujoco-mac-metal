@@ -89,7 +89,14 @@ octrees, the five bundled analytic SDF providers, all eight rigid partners
 (including Plane-SDF and Mesh-SDF), seam/singularity neighborhoods, full-mass
 forces, true MPS fault isolation/repair, and the complete 900-step screw-chute
 comparison, loaded replays, 1× force-overlay GIF and bounded native Mac viewer.
-Milestones 014–020 remain open.**
+Milestone 014 qualifies the complete constraint solver and option matrix across
+`PGS`, `CG` and `Newton`, pyramidal and elliptic cones, `condim` `1/3/4/6`,
+`noslip` post-pass reconstruction across all three solvers, `mjENBL_DIAGEXACT`
+exact constraint diagonal/impedance across dense and component mass routes,
+`mjSTATE_WARMSTART` cost-gated retention and `mjDSBL_WARMSTART`, `mjDSBL_ISLAND`
+multi-island vs monolithic parity, `iterations=0/1` budget boundaries, and the
+complete 700-step friction carousel, loaded checkpoint replay and 1× comparison GIF.
+Milestones 015–020 remain open.**
 Inventory qualification does not establish native physics correctness. Earlier
 bounded capabilities and selected development fixtures remain usable and retain
 their passing checks. Further milestones are qualified individually, in order.

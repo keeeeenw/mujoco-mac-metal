@@ -42,5 +42,6 @@ The `--headless --check` run asserts actual native behavior: the low sphere
 slips several times more than the high stack (high ~0.06 m/s, low ~0.33 m/s),
 the high stack traverses with the platform (>0.05 m), the stack survives
 (gap <0.15 m), early parity is exact (<5e-4), end parity stays within 3e-2
-(position) / 0.2 (quat), and penetration stays below 0.02 m. Typical native
-parity is ~0.6 mm position / 0.001 rad quat.
+(position) / 0.2 (quat), and penetration stays below 0.02 m. Measured native
+parity at Milestone 014 acceptance is `4.54e-8 m` (`0.000045 mm`) position and
+`1.99e-6 rad` quaternion.

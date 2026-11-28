@@ -1729,13 +1729,14 @@ class FlexContactProgram:
     self._active_link_overflow = torch.zeros(
         (self.batch_size,), dtype=torch.int32, device=self.device)
     if self.device.type == "mps" and d.slot_count:
+      from mujoco_metal.source_identity import compile_metal_shader
       started = time.perf_counter()
-      self._shader = torch.mps.compile_shader(
+      self._shader = compile_metal_shader(
           _COLLISION_SHADER.read_text() + "\n" + _CONVEX_SHADER.read_text()
           + "\n" + _PLUGIN_SDF_SHADER.read_text()
           + "\n" + _SDF_SHADER.read_text() + "\n" + _SHADER.read_text()
           + "\n" + _COMMON_CCD_SHADER.read_text()
-          + "\n" + _COMMON_FLEX_PAIR_SHADER.read_text())
+          + "\n" + _COMMON_FLEX_PAIR_SHADER.read_text(), torch)
       _flex_pipeline_log("compile_shader returned", started)
     else:
       self._shader = None

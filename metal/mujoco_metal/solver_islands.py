@@ -696,7 +696,8 @@ class MetalSolverIslandWorkspace:
     ):
       if elements > self._I32_MAX:
         raise OverflowError(f"{name} element count exceeds signed int32 addressing")
-    self._library = torch.mps.compile_shader(self._SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(self._SHADER.read_text(), torch)
     self._kernel = self._library.build_solver_island_partition
 
     def int_tensor(values, minimum=1):

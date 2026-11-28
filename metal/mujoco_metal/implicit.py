@@ -268,7 +268,8 @@ class ImplicitFastProgram:
       raise RuntimeError("implicitfast stage requires PyTorch MPS compile_shader")
     self._torch, self._device = torch, torch.device("mps")
     self._empty_input = torch.zeros(1, dtype=torch.float32, device=self._device)
-    self._library = torch.mps.compile_shader(_SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(_SHADER.read_text(), torch)
     self._assemble = self._library.assemble_implicit_mass
     from mujoco_metal.smooth_solve import MetalDenseSolve
     self._solver = MetalDenseSolve(self.descriptor.nv, self.batch_size)
@@ -460,7 +461,8 @@ class ImplicitProgram:
       raise RuntimeError("implicit stage requires PyTorch MPS compile_shader")
     self._torch, self._device = torch, torch.device("mps")
     self._empty_input = torch.zeros(1, dtype=torch.float32, device=self._device)
-    self._library = torch.mps.compile_shader(_FULL_SHADER.read_text())
+    from mujoco_metal.source_identity import compile_metal_shader
+    self._library = compile_metal_shader(_FULL_SHADER.read_text(), torch)
     self._assemble = self._library.assemble_nonsymmetric_implicit_mass
     from mujoco_metal.smooth_solve import MetalGeneralDenseSolve
     self._solver = MetalGeneralDenseSolve(self.descriptor.nv, self.batch_size)

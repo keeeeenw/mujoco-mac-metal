@@ -1936,3 +1936,64 @@ captured wall time vs `0.218 s` simulated time, `8` macOS GUI registration
 notices, `0` Metal/GPU errors, CPU stepping forbidden) pass. Third-party SDF
 plugins and deformable flex–SDF collision retain Milestones 018 and 019.
 **Milestone 014 is next.**
+
+
+## Sequential constraint solver qualification (014) — 2026-11-27
+
+Milestone 014 is accepted for the complete rigid constraint-solver and option
+matrix against the installed pinned MuJoCo 3.10.0 CPU engine (`libmujoco.3.10.0.dylib`),
+with MPS CPU fallback disabled (`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host
+physics fallback. Earlier milestones 005–013 retain their recorded producing
+revisions; Milestones 015–020 remain open.
+
+Coverage spans the full 24-case coupled solver/cone/dimension crosswalk
+(`PGS`, `CG`, `Newton` × `pyramidal`, `elliptic` × `condim` `1, 3, 4, 6`) on
+mixed constraint systems combining differential equalities, joint limits,
+DOF dry friction, fixed tendons and frictional contacts; `noslip` post-pass
+multiplier projection and smooth-acceleration dual reconstruction across all
+three solvers and both cones; `mjENBL_DIAGEXACT` exact row diagonal and cone
+impedance across both `integrated_euler_v1` (dense mass) and `integrated_scalable_v1`
+(block-sparse component mass), preserving POS-captured exact `R` bit-identically
+across cached VEL/ACC/CONSTRAINT and transactional `mj_inverseSkip` stages;
+`mjSTATE_WARMSTART` read/write round-trip, adversarial warm-seed cost gating
+with per-world isolation, and bit-identical cold-start equivalence under
+`mjDSBL_WARMSTART`; `mjDSBL_ISLAND` multi-island vs monolithic parity across
+mixed contact/airborne worlds; and finite `iterations=0` and `iterations=1`
+budget boundaries without polish over-extension.
+
+Targeted runtime repairs resolved four defects uncovered by the qualification
+matrix without relaxing any tolerance or iteration budget:
+1. Subnormal DOF/low-word gradient residuals (`< 2^-126` of active island
+   gradient scale and `<= 1e-6` of the requested outer tolerance) before Newton's
+   scaled PCG Hessian solve, plus subnormal preconditioner-only components when
+   `precondition_scale` is normal, preventing false status-2 aborts on symmetric
+   multi-step Newton rollouts while keeping standalone ill-posed subnormal RHS
+   witnesses fail-closed.
+2. Source mass-residual (`mass_matrix_low` / `mass_blocks_low` /
+   `tendon_armature_blocks_low`) propagation through dense paired smooth-acceleration
+   solves (`dense_spd_solve_pair`), Newton Section-10 mass-residual checks, and
+   POS `assemble_device` exact-impedance recomputation, eliminating a 1-ULP POS
+   vs CONSTRAINT `R` drift on `integrated_scalable_v1`.
+3. Preserving `CG`'s accepted primal acceleration on unrefined dense solves
+   rather than applying an unprojected dual Picard step that amplified `3.7e-7`
+   primal residuals by stiff penalty ratios on small tip inertias.
+4. Reconciling pre-filter `model.coupled.geom_size_source` capacity upper bounds
+   when `contype`/`conaffinity` filtering excludes all `{plane, box}` and
+   `{capsule, box}` pairs, plus caching compiled Metal shader libraries across
+   simulation constructions and detaching unbound non-013 entrypoints cleanly
+   from the 013 ledger.
+
+All 22 solver regression suites (including all 89 items in
+`test_solver_completion_014.py`, all 18 items in `test_primal_hessian_precision.py`,
+all 18 items in `test_constraint_impedance_public_020.py`, `test_pgs_pair_pipeline.py`,
+and `test_mesh_newton_l2_011.py`), all 56 items in `test_solver_qualification_014.py`
+(55 native GPU + 1 host), and the Milestone 013 SDF qualification regression
+(`test_sdf_qualification_013.py` and `test_sdf_staged_producer.py`) pass with
+zero failures.
+
+The 700-step `friction_carousel` native vs CPU check, mid-episode loaded
+checkpoint replay, and fresh side-by-side 1× GIF (`36e6be4e2d91b2f4e08dd5c568c79c677f009e97f99b03544774b83dffa917a6`)
+pass: maximum `qpos` error `4.5376e-8 m` (`0.0000454 mm`), maximum quaternion
+error `1.9902e-6 rad`, maximum penetration `6.419 mm` (bound `20 mm`), mean
+high-grip vs low-grip slip `0.05922 m/s` vs `0.33066 m/s`, and maximum stack gap
+`0.08000 m`. **Milestone 015 is next.**

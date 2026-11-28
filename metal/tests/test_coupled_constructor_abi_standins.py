@@ -12,14 +12,20 @@ import pytest
 
 
 class _Tensor:
-  def __init__(self, value):
+  def __init__(self, value, dtype=None, device=None):
     self.value = np.asarray(value)
+    self.dtype = dtype if dtype is not None else (
+        "int32" if self.value.dtype.kind in "iu" else "float32")
+    self.device = device if device is not None else SimpleNamespace(type="mps")
 
   def numel(self):
     return self.value.size
 
+  def is_contiguous(self):
+    return True
+
   def __getitem__(self, item):
-    return _Tensor(self.value[item])
+    return _Tensor(self.value[item], dtype=self.dtype, device=self.device)
 
 
 class _Library:
@@ -28,6 +34,7 @@ class _Library:
 
 
 class _TorchStandin:
+  Tensor = _Tensor
   float32 = "float32"
   int32 = "int32"
 
@@ -35,27 +42,29 @@ class _TorchStandin:
     self.backends = SimpleNamespace(
         mps=SimpleNamespace(is_available=lambda: True))
     self.mps = SimpleNamespace(compile_shader=lambda source: _Library())
+    self._default_device = SimpleNamespace(type="mps")
 
-  @staticmethod
-  def device(name):
+  def device(self, name):
+    if name == "mps":
+      return self._default_device
     return SimpleNamespace(type=name)
 
-  @staticmethod
-  def as_tensor(value, **kwargs):
-    return _Tensor(value)
+  def as_tensor(self, value, **kwargs):
+    return _Tensor(value, dtype=kwargs.get("dtype"),
+                   device=kwargs.get("device", self._default_device))
 
-  @staticmethod
-  def tensor(value, **kwargs):
-    return _Tensor(value)
+  def tensor(self, value, **kwargs):
+    return _Tensor(value, dtype=kwargs.get("dtype"),
+                   device=kwargs.get("device", self._default_device))
 
-  @staticmethod
-  def empty(shape, **kwargs):
-    return _Tensor(np.empty(shape, dtype=np.int32))
+  def empty(self, shape, **kwargs):
+    return _Tensor(np.empty(shape, dtype=np.int32), dtype=kwargs.get("dtype"),
+                   device=kwargs.get("device", self._default_device))
 
-  @staticmethod
-  def zeros(shape, **kwargs):
+  def zeros(self, shape, **kwargs):
     dtype = np.int32 if kwargs.get("dtype") == "int32" else np.float32
-    return _Tensor(np.zeros(shape, dtype=dtype))
+    return _Tensor(np.zeros(shape, dtype=dtype), dtype=kwargs.get("dtype"),
+                   device=kwargs.get("device", self._default_device))
 
 
 @pytest.mark.parametrize(("jacobian", "expected_mode"),
@@ -70,7 +79,7 @@ def test_real_constructor_packs_dense_and_sparse_layout_before_constants(
   torch = _TorchStandin()
   monkeypatch.setitem(sys.modules, "torch", torch)
   monkeypatch.setattr(MetalCoupledConstraints, "prepare_workspace",
-                      lambda self, batch_size: None)
+                      lambda self, batch_size, **kwargs: None)
   solver = MetalCoupledConstraints(model)
   assert solver._component_operator_layout_device is None
   assert solver._component_mass_storage == "dense"

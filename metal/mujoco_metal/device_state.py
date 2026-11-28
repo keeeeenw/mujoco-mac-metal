@@ -375,8 +375,9 @@ class DeviceState:
         self._clear_rows_dims = None
         self._warning_rows_dims = None
         if self._device.type == 'mps':
+            from mujoco_metal.source_identity import compile_metal_shader
             source = Path(__file__).with_name('shaders').joinpath('state_reset.metal').read_text()
-            library = torch.mps.compile_shader(source)
+            library = compile_metal_shader(source, torch)
             self._reset_shader = library.reset_state_rows
             self._clear_rows_shader = library.clear_float_rows
             self._clear_int_rows_shader = library.clear_int_rows
@@ -1234,7 +1235,7 @@ class DeviceState:
             probe.restore(snapshot, env_ids=env_ids) if _v013 is None else probe.restore(snapshot, env_ids=env_ids, _r013=_v013)
             return True
 
-        if _r013 is None:
+        if _r013 is None or getattr(_r013, '_ledger', None) is None:
             return _run(None)
         from mujoco_metal.operation_ownership import operation
         _validation_entry = operation(_r013._ledger._sim(), 'restore_validation', inputs={'state': self, 'snapshot': snapshot, 'env_ids': env_ids}, parent=_r013, parent_edge='restore.validation')

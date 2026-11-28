@@ -34,9 +34,10 @@ class SourceRigidDynamics:
         meta, constants = _source_constants(model, armature)
         self.meta = _original013_create('meta', torch.as_tensor(meta if meta.size else np.zeros(1, np.int32), device=device))
         self.constants = _original013_create('constants', torch.as_tensor(constants, device=device))
+        from mujoco_metal.source_identity import compile_metal_shader
         p = Path(__file__).parent / 'shaders'
         source = '#define MUJOCO_METAL_SOURCE_MATH_ONLY\n' + (p / 'common_ccd_core.metal').read_text() + '\n#undef MUJOCO_METAL_SOURCE_MATH_ONLY\n' + (p / 'position_math.metal').read_text() + (p / 'source_rigid.metal').read_text()
-        self.library = torch.mps.compile_shader(source)
+        self.library = compile_metal_shader(source, torch)
 
     def fork_workspace(self, batch):
         """Share immutable constants/shaders but own explicit-query scratch."""

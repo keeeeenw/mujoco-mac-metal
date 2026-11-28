@@ -109,7 +109,7 @@ def lifecycle_transaction(sim, *, _r013=None, _original013_pending_energy=None):
             restore_publication_before = None
             _original013_step_exchange_before = None
             _original013_binding_witness_before = None
-            if _r013 is not None and _r013.name in ('restore', 'reset'):
+            if _r013 is not None and getattr(_r013, '_ledger', None) is not None and _r013.name in ('restore', 'reset'):
                 restore_provider = _r013._ledger._plan_source
                 restore_publication_before = restore_provider._original013_restore_publication
                 _original013_step_exchange_before = restore_provider._original013_step_exchange

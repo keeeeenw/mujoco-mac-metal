@@ -397,7 +397,8 @@ class MetalComponentMassSolver:
         import torch
         self._torch = torch
         self._device = torch.device('mps')
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._merge_dims = _original013_create('_merge_dims', torch.tensor([self.ncomponent, batch_size], dtype=torch.int32, device=self._device))
         self._component_layout = _original013_create('_component_layout', torch.as_tensor(packed, dtype=torch.int32, device=self._device))
         self._dims = _original013_create('_dims', torch.tensor([self.nv, self.ncomponent, batch_size, self.nnz, rhs_capacity, 0], dtype=torch.int32, device=self._device))

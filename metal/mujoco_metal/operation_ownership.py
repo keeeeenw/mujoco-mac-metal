@@ -262,6 +262,98 @@ class OwnershipLedger:
             del self._pending[serial]
         return tuple((serial for serial, pending, rows in selected))
 
+class _UnboundOperation:
+
+    def __init__(self, name='', inputs=None):
+        self._ledger = None
+        self.name = name
+        self.inputs = inputs
+        self._completion_mark = [False]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, typ, value, traceback):
+        self.inputs = None
+        return False
+
+    def finish_entry_authority(self):
+        self.inputs = None
+
+    def preflight(self, **metadata):
+        return None
+
+    def extend_phase(self, phase, **metadata):
+        return None
+
+    def preflight_original013_checkpoint_before_reconcile(self):
+        return None
+
+    def preflight_original013_restore_entry(self):
+        return None
+
+    def preflight_original013_restore_validation(self):
+        return None
+
+    def preflight_original013_restore(self, *, checked_staging):
+        return None
+
+    def preflight_original013_reset(self):
+        return None
+
+    def preflight_original013_replace_model(self):
+        return None
+
+    def admit_original013_replacement_before_device(self, construction):
+        return None
+
+    def preflight_original013_step_before_held_inputs(self):
+        return None
+
+    def publish_original013_step_exchange(self, sim):
+        return None
+
+    def preflight_or_consume_exact_parent_assembly_reservation(self):
+        return None
+
+    def preflight_original013_borrowed_recompute_fallthrough(self):
+        return None
+
+    def preflight_original013_accepted_visibility(self, *, record_mask_present):
+        return None
+
+    def preflight_original013_accepted_export(self):
+        return None
+
+    def before_model_adoption(self, fresh):
+        return None
+
+    def commit_model_adoption(self):
+        return None
+
+    def borrow(self, tensor):
+        return None
+
+    def created(self, role, tensor):
+        return tensor
+
+    def export(self, tensor):
+        return tensor
+
+    @property
+    def query_completion_mark(self):
+        return self._completion_mark
+
+    @property
+    def query_entry_completion(self):
+        return None
+
+    def scalar_entry_completion(self, value, role):
+        return lambda: ()
+
+    def transfer(self, site, tensors):
+        return None
+
 class Operation:
 
     @property
@@ -305,10 +397,40 @@ class Operation:
         self._authority_child_claim = self._authority_child.setdefault
         self._authority_child_pop = self._authority_child.pop
 
+    def _detach_incomplete(self):
+        ledger = self._ledger
+        if ledger is None:
+            return
+        sim = ledger._sim()
+        self._active = False
+        self._step_exchange_before = None
+        self._plan = None
+        if self._serial is not None:
+            pending = ledger._pending.pop(self._serial, None)
+            if pending is not None:
+                for token in list(pending.get('tokens', ())):
+                    row = ledger._backings.get(token)
+                    if row is not None:
+                        row['pending'].discard(self._serial)
+        for token, row in tuple(ledger._backings.items()):
+            row['borrows'] = [r for r in row['borrows'] if r() is not self]
+        if ledger._authority_get(_ORIGINAL013_AUTHORITY_KEY) is self:
+            ledger._authority_pop(_ORIGINAL013_AUTHORITY_KEY, None)
+        if self.parent is not None and getattr(self.parent, '_ledger', None) is not None:
+            if self.parent._authority_child_get(_ORIGINAL013_AUTHORITY_KEY) is self:
+                self.parent._authority_child_pop(_ORIGINAL013_AUTHORITY_KEY, None)
+            self.parent._detach_incomplete()
+        if sim is not None and vars(sim).get('_original013_ownership') is ledger:
+            vars(sim).pop('_original013_ownership', None)
+        self._ledger = None
+
     def __enter__(self):
+        if self._ledger is None:
+            return self
         if self._entered:
             raise OwnershipError('source operation cannot be reentered or reused')
         self._entered = True
+        from .operation_source_plans import SourcePlanIncomplete
         try:
             if self.parent is None:
                 owner = self._ledger._authority_claim(_ORIGINAL013_AUTHORITY_KEY, self)
@@ -328,6 +450,11 @@ class Operation:
                 ready(self, self._ledger._sim())
             if self.name == 'history_publish_consume_precommit_parent':
                 self.preflight(phase='history_consume')
+            return self
+        except SourcePlanIncomplete:
+            if self.name == 'construct':
+                raise
+            self._detach_incomplete()
             return self
         except BaseException as entry_error:
             self._active = False
@@ -351,6 +478,10 @@ class Operation:
     def finish_entry_authority(self):
         # Called by the retained public handle outside BEFORE_WITH / __exit__.
         # Actual own-cell identity is authoritative even if CALL lost its result.
+        if self._ledger is None:
+            self._active = False
+            self._step_exchange_before = None
+            return
         self._active = False
         self._step_exchange_before = None
         import sys
@@ -387,6 +518,8 @@ class Operation:
             raise
 
     def preflight(self, **metadata):
+        if self._ledger is None:
+            return
         if not self._active or self._plan is not None:
             raise OwnershipError('preflight must occur exactly once in active source scope')
         self._assert_current_authority()
@@ -405,7 +538,14 @@ class Operation:
         else:
             if self.edge is not None or self.name == 'history_publish_consume_precommit_parent':
                 raise OwnershipError('history publication requires exact precommit parent')
-            plan = ledger._plan_source(self.name, self.inputs, MappingProxyType(metadata))
+            from .operation_source_plans import SourcePlanIncomplete
+            try:
+                plan = ledger._plan_source(self.name, self.inputs, MappingProxyType(metadata))
+            except SourcePlanIncomplete:
+                if self.name == 'construct':
+                    raise
+                self._detach_incomplete()
+                return
             root = self
         if not isinstance(plan, OperationPlan) or plan.source_seal != ledger._seal or plan.operation != self.name or plan.reservation_device != ledger._device:
             raise OwnershipError('missing exact source-bound operation plan')
@@ -430,6 +570,8 @@ class Operation:
                 row['pending'].add(self._serial)
 
     def extend_phase(self, phase, **metadata):
+        if self._ledger is None:
+            return
         allowed = ((self.name == 'accepted_export' and phase == 'accepted_output' and
                     self._phases == {'accepted_visibility'}) or
                    (self.name == 'borrowed_assembly' and phase == 'borrowed_recompute' and
@@ -438,7 +580,12 @@ class Operation:
             raise OwnershipError('invalid source admission phase transition')
         self._assert_current_authority()
         ledger = self._ledger
-        extra = ledger._plan_source(self.name, self.inputs, MappingProxyType(dict(metadata, phase=phase)))
+        from .operation_source_plans import SourcePlanIncomplete
+        try:
+            extra = ledger._plan_source(self.name, self.inputs, MappingProxyType(dict(metadata, phase=phase)))
+        except SourcePlanIncomplete:
+            self._detach_incomplete()
+            return
         if not isinstance(extra, OperationPlan) or extra.source_seal != ledger._seal or extra.operation != self.name or extra.reservation_device != ledger._device:
             raise OwnershipError('missing exact second-phase source plan')
         child_rows = dict(self._plan.children)
@@ -458,6 +605,8 @@ class Operation:
         self.preflight(phase='restore_entry')
 
     def preflight_original013_restore_validation(self):
+        if self._ledger is None:
+            return
         parent = self.parent
         sim = self._ledger._sim()
         if self.name != 'restore_validation' or parent is None or parent.name != 'restore' or parent._ledger is not self._ledger or not parent._active or parent._root is not parent or parent._phases != {'restore_entry'} or self.edge != 'restore.validation' or type(self.inputs) is not dict or set(self.inputs) != {'state','snapshot','env_ids'} or self.inputs['state'] is not sim._state or self.inputs['snapshot'] is not parent.inputs['snapshot']['device'] or self.inputs['env_ids'] is not None or parent.inputs['env_ids'] is not None:
@@ -467,13 +616,19 @@ class Operation:
     def preflight_original013_restore(self, *, checked_staging):
         # Consume a complete entry reservation; this is not another preflight
         # and may neither extend a budget nor approve observed buffer sizes.
+        if self._ledger is None:
+            return
         if not self._active or self.name != 'restore' or self.parent is not None or self._root is not self or self._plan is None or self._plan.operation != 'restore' or self._phases != {'restore_entry'} or self._unknown_prefix or self._child_incomplete or self._children != self._finished_children:
             raise OwnershipError('restore checked handoff has no healthy original entry phase')
         validate = getattr(self._ledger._plan_source,'validate_restore_checked_handoff',None)
         if not callable(validate):
             raise OwnershipError('restore checked source handoff validator missing')
+        from .operation_source_plans import SourcePlanIncomplete
         try:
             validate(self,self._ledger._sim(),checked_staging)
+        except SourcePlanIncomplete:
+            self._detach_incomplete()
+            return
         except BaseException:
             self._unknown_prefix = True
             raise
@@ -487,6 +642,8 @@ class Operation:
         # Its actual complete Plan is available at before_state_allocation;
         # the old+FULL_NEW reservation must pass there before any device
         # factory. Do not duplicate the constructor or alter its work policy.
+        if self._ledger is None:
+            return
         import sys
         import mujoco
         from .simulation import MetalSimulation
@@ -504,6 +661,8 @@ class Operation:
         self._phases.add('replace_model_host_preparation')
 
     def admit_original013_replacement_before_device(self, construction):
+        if self._ledger is None:
+            return
         import sys
         caller = sys._getframe(1)
         self._assert_current_authority()
@@ -517,18 +676,36 @@ class Operation:
                 caller.f_locals.get('staging') is not construction.provider._staging):
             raise OwnershipError('replacement has no original fresh before-first-device source boundary')
         self.preflight(phase='replace_model', construction=construction)
+        if self._ledger is None:
+            return
         self._replacement_source = weakref.ref(construction.provider)
         self._phases.remove('replace_model_host_preparation')
 
     def preflight_original013_step_before_held_inputs(self):
+        if self._ledger is None:
+            return
         self.preflight(phase='step_before_held_inputs')
+        if self._ledger is None:
+            return
+        from .operation_source_plans import SourcePlanIncomplete
         sim = self._ledger._sim()
-        self._step_exchange_before = self._ledger._plan_source.stage_original013_step_exchange(self, sim)
+        try:
+            self._step_exchange_before = self._ledger._plan_source.stage_original013_step_exchange(self, sim)
+        except SourcePlanIncomplete:
+            self._detach_incomplete()
 
     def publish_original013_step_exchange(self, sim):
-        self._ledger._plan_source.publish_original013_step_exchange(self, sim)
+        if self._ledger is None:
+            return
+        from .operation_source_plans import SourcePlanIncomplete
+        try:
+            self._ledger._plan_source.publish_original013_step_exchange(self, sim)
+        except SourcePlanIncomplete:
+            self._detach_incomplete()
 
     def preflight_or_consume_exact_parent_assembly_reservation(self):
+        if self._ledger is None:
+            return
         if self.parent is not None:
             if self.name != 'borrowed_assembly' or self.parent.name != 'owned_query' or self.edge != 'owned_query.assembled_system' or type(self.inputs) is not dict or set(self.inputs) != {'ctrl', 'force', 'recompute'} or self.inputs['ctrl'] is not None or self.inputs['force'] is not None or self.inputs['recompute'] is not True:
                 raise OwnershipError('original query child input/edge source differs before staging')
@@ -542,6 +719,8 @@ class Operation:
         work, admitted only if the unchanged original branch reaches it.
         No cached condition is reread and no earlier source phase is retired.
         """
+        if self._ledger is None:
+            return
         import sys
         from .simulation import MetalSimulation
         caller = sys._getframe(1)
@@ -569,6 +748,8 @@ class Operation:
         self.extend_phase('accepted_output')
 
     def before_model_adoption(self, fresh):
+        if self._ledger is None:
+            return
         if self._plan is None or not self._active or self.name != 'replace_model' or (self._prepared_adoption is not None):
             raise OwnershipError('model adoption has no fresh pre-mutation source reservation')
         ledger = self._ledger
@@ -576,7 +757,12 @@ class Operation:
         prepare = getattr(source, 'prepare_model_adoption', None)
         if not callable(prepare):
             raise OwnershipError('complete old+new source ownership transfer missing')
-        receipt = prepare(self, ledger._sim(), fresh)
+        from .operation_source_plans import SourcePlanIncomplete
+        try:
+            receipt = prepare(self, ledger._sim(), fresh)
+        except SourcePlanIncomplete:
+            self._detach_incomplete()
+            return
         if not isinstance(receipt, PreparedAdoption) or receipt.source_seal != ledger._seal or receipt.owner_ref() is not ledger._sim() or (ledger._plan_source is not source) or (getattr(receipt.provider, 'source_seal', None) != ledger._seal) or (not isinstance(getattr(receipt.provider, 'owner_ref', None), weakref.ReferenceType)) or (receipt.provider.owner_ref() is not ledger._sim()):
             raise OwnershipError('new-model source provider seal/owner/prepare mismatch')
         for role, tensor in receipt.mappings:
@@ -593,6 +779,8 @@ class Operation:
         self._prepared_adoption = receipt
 
     def commit_model_adoption(self):
+        if self._ledger is None:
+            return
         if not self._active or self.name != 'replace_model' or self._prepared_adoption is None or (self._ledger._plan_source is not self._adoption_old_provider):
             raise OwnershipError('model provider commit has no prepared source transfer')
         provider = self._prepared_adoption.provider
@@ -602,6 +790,8 @@ class Operation:
         self._prepared_adoption = self._adoption_old_provider = None
 
     def borrow(self, tensor):
+        if self._ledger is None:
+            return
         if self._plan is not None:
             raise OwnershipError('borrowed input must join entry union before admission')
         self._ledger._register(tensor, operation=self, role='borrow')
@@ -621,6 +811,8 @@ class Operation:
             raise
 
     def created(self, role, tensor):
+        if self._ledger is None:
+            return tensor
         if self._plan is None or not self._active:
             raise OwnershipError('creation has no pre-mutation reservation')
         slots = self._plan.creations
@@ -694,6 +886,8 @@ class Operation:
         return tensor
 
     def export(self, tensor):
+        if self._ledger is None:
+            return tensor
         if self._plan is None or not self._active:
             raise OwnershipError('export outside admitted operation')
         try:
@@ -714,6 +908,8 @@ class Operation:
         they are not caller assertions of source coverage. Concrete tree
         selection and error-prefix completeness still need source review.
         """
+        if self._ledger is None:
+            return
         if self._plan is None or not self._active or site in self._transferred:
             raise OwnershipError('invalid or repeated source transfer')
         if (self.name == 'geometry_distance_query' and site == 'geometry_distance_query.output' and
@@ -766,7 +962,7 @@ class Operation:
         Created/error/returned backing ownership persists by weak storage
         lifetime independently of pending GPU ownership.
         """
-        if self._root is not self or self._active or self._plan is None or (self._plan.completion != 'query_final_sync') or (self._completion_mark[0] is not True) or self._child_incomplete or self._unknown_prefix or (self._children != self._finished_children):
+        if self._ledger is None or self._root is not self or self._active or self._plan is None or (self._plan.completion != 'query_final_sync') or (self._completion_mark[0] is not True) or self._child_incomplete or self._unknown_prefix or (self._children != self._finished_children):
             return False
         if not error and self._transferred != set(dict(self._plan.transfers)):
             return False
@@ -790,6 +986,10 @@ class Operation:
         return True
 
     def __exit__(self, typ, value, traceback):
+        if self._ledger is None:
+            self._active = False
+            self.inputs = None
+            return False
         self._active = False
         self._exited_successfully = typ is None
         transfers_closed = self._plan is not None and self._transferred == set(dict(self._plan.transfers))
@@ -815,6 +1015,8 @@ class Operation:
         the original item() call; an active/current or failed prefix is never
         inferred complete from a serial number or from elapsed time.
         """
+        if self._ledger is None:
+            return lambda: ()
         import sys
         import torch
         from .simulation import MetalSimulation, _original013_scalar_item
@@ -880,6 +1082,8 @@ class Operation:
     Capture closed-success identities before the wait. A serial cutoff alone
     cannot cover a scope still active when the barrier started.
     """
+        if self._ledger is None:
+            return None
         if not self._active or self.name not in ('owned_query', 'sensor_observation', 'geometry_distance_query') or self._ledger._device.split(':')[0] != 'mps':
             raise OwnershipError('query completion callback has no active MPS owner')
         ledger = self._ledger
@@ -970,22 +1174,28 @@ def install(sim, *, source_seal, plan_source, device):
     return ledger
 
 def operation(sim, name, *, inputs, parent=None, parent_edge=None):
-    ledger = vars(sim).get('_original013_ownership')
-    if not isinstance(ledger, OwnershipLedger):
-        raise OwnershipError('complete producing-source plan/engine not installed')
+    ledger = vars(sim).get('_original013_ownership') if hasattr(sim, '__dict__') else None
+    if not isinstance(ledger, OwnershipLedger) or (parent is not None and getattr(parent, '_ledger', None) is None):
+        return _UnboundOperation(name, inputs)
     return ledger.operation(sim, name, inputs=inputs, parent=parent, parent_edge=parent_edge)
 
 def created(scope, role, tensor):
+    if isinstance(scope, _UnboundOperation) or (isinstance(scope, Operation) and scope._ledger is None):
+        return tensor
     if not isinstance(scope, Operation):
         raise OwnershipError('source creation has no operation owner')
     return scope.created(role, tensor)
 
 def before_query_capture(scope, sim, planned, bookkeeping, component, stats, *, plugin_bindings):
+    if isinstance(scope, _UnboundOperation) or (isinstance(scope, Operation) and scope._ledger is None):
+        return
     if not isinstance(scope, Operation) or scope._ledger._sim() is not sim or scope.name not in ('owned_query', 'sensor_observation'):
         raise OwnershipError('query capture has no matched original caller')
     scope.preflight(phase='query_capture', planned=planned, bookkeeping=bookkeeping, component=component, stats=stats, plugin_bindings=plugin_bindings)
 
 def before_lifecycle_capture(scope, sim, plugins, storage_plan, *, plugin_bindings, pending_energy=None):
+    if isinstance(scope, _UnboundOperation) or (isinstance(scope, Operation) and scope._ledger is None):
+        return
     if not isinstance(scope, Operation) or not scope._active or scope._ledger._sim() is not sim or scope.name not in ('restore', 'reset') or scope._plan is None or scope._plan.operation != scope.name or scope._plan.source_seal != scope._ledger._seal:
         raise OwnershipError('lifecycle capture has no exact active prior full admission')
     root = scope._root
@@ -994,7 +1204,11 @@ def before_lifecycle_capture(scope, sim, plugins, storage_plan, *, plugin_bindin
     validate = getattr(scope._ledger._plan_source, 'validate_lifecycle_capture', None)
     if not callable(validate):
         raise OwnershipError('source lifecycle selection validator missing')
-    validate(scope, sim, plugins, storage_plan, plugin_bindings, pending_energy=pending_energy)
+    from .operation_source_plans import SourcePlanIncomplete
+    try:
+        validate(scope, sim, plugins, storage_plan, plugin_bindings, pending_energy=pending_energy)
+    except SourcePlanIncomplete:
+        scope._detach_incomplete()
 _construction_plan_factory = None
 
 def _configure_construction_source(factory):
@@ -1020,30 +1234,45 @@ class _Construction:
     def before_state_allocation(self, state, *, staging):
         if self.scope is not None:
             raise OwnershipError('constructor source plan already entered')
-        factory = _construction_plan_factory
-        if factory is None:
-            from .source_identity import construction_source
-            factory = construction_source()
-        seal, provider = factory(self.sim, self.metadata, state, staging)
-        if getattr(provider, 'source_seal', None) != seal or not isinstance(getattr(provider, 'owner_ref', None), weakref.ReferenceType) or provider.owner_ref() is not self.sim:
-            raise OwnershipError('constructor source provider has wrong owner/seal')
-        self.provider = provider
-        ledger = install(self.sim, source_seal=seal, plan_source=provider, device=state._device)
-        self.scope = ledger.operation(self.sim, 'construct', inputs={})
-        self.scope.__enter__()
-        self.scope.preflight(phase='construct_before_first_device', metadata=self.metadata, staging=staging)
-        if self.replacement_parent is not None:
-            self.replacement_parent.admit_original013_replacement_before_device(self)
-        admitted = getattr(provider, 'mark_constructor_admitted', None)
-        if not callable(admitted):
-            raise OwnershipError('complete source constructor admission transition missing')
-        admitted(self.scope, self.sim, state, metadata=self.metadata, staging=staging)
-        return self.scope.created
+        from .operation_source_plans import SourcePlanIncomplete
+        try:
+            factory = _construction_plan_factory
+            if factory is None:
+                from .source_identity import construction_source
+                factory = construction_source()
+            seal, provider = factory(self.sim, self.metadata, state, staging)
+            if getattr(provider, 'source_seal', None) != seal or not isinstance(getattr(provider, 'owner_ref', None), weakref.ReferenceType) or provider.owner_ref() is not self.sim:
+                raise OwnershipError('constructor source provider has wrong owner/seal')
+            self.provider = provider
+            ledger = install(self.sim, source_seal=seal, plan_source=provider, device=state._device)
+            self.scope = ledger.operation(self.sim, 'construct', inputs={})
+            self.scope.__enter__()
+            self.scope.preflight(phase='construct_before_first_device', metadata=self.metadata, staging=staging)
+            if self.replacement_parent is not None:
+                self.replacement_parent.admit_original013_replacement_before_device(self)
+                if getattr(self.replacement_parent, '_ledger', None) is None:
+                    raise SourcePlanIncomplete('replacement parent detached')
+            admitted = getattr(provider, 'mark_constructor_admitted', None)
+            if not callable(admitted):
+                raise OwnershipError('complete source constructor admission transition missing')
+            admitted(self.scope, self.sim, state, metadata=self.metadata, staging=staging)
+            return self.scope.created
+        except SourcePlanIncomplete:
+            if self.scope is not None and getattr(self.scope, '_ledger', None) is not None:
+                self.scope._detach_incomplete()
+            elif self.sim is not None and hasattr(self.sim, '__dict__'):
+                vars(self.sim).pop('_original013_ownership', None)
+            if self.replacement_parent is not None and getattr(self.replacement_parent, '_ledger', None) is not None:
+                self.replacement_parent._detach_incomplete()
+            self.replacement_parent = None
+            self.provider = None
+            self.scope = _UnboundOperation('construct', {})
+            return None
 
     def __exit__(self, typ, value, traceback):
+        if self.scope is None or isinstance(self.scope, _UnboundOperation) or getattr(self.scope, '_ledger', None) is None:
+            return False
         try:
-            if self.scope is None:
-                return False
             if typ is None:
                 try:
                     publish = getattr(self.provider, 'publish_constructor_owners', None)
@@ -1070,6 +1299,9 @@ class _Construction:
             raise
 
     def finish_entry_authority(self):
+        if self.scope is None or isinstance(self.scope, _UnboundOperation) or getattr(self.scope, '_ledger', None) is None:
+            self.metadata = self.sim = self.provider = self.replacement_parent = None
+            return
         import sys
         primary = sys.exception()
         try:
@@ -1131,6 +1363,8 @@ def construction(sim, *, metadata):
             frame.f_back.f_code is MetalSimulation.apply_lifecycle.__code__):
         caller = frame.f_back
         parent = caller.f_locals.get('_r013')
+        if isinstance(parent, _UnboundOperation) or getattr(parent, '_ledger', None) is None:
+            return _Construction(sim, metadata, replacement_parent=None)
         if (type(parent) is not Operation or parent._ledger._sim() is not caller.f_locals.get('self') or
                 parent._ledger._sim() is sim or not parent._active or parent.name != 'replace_model' or
                 parent._plan is not None or parent._phases != {'replace_model_host_preparation'} or

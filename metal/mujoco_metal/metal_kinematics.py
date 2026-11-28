@@ -163,8 +163,9 @@ class MetalKinematics:
             raise RuntimeError('PyTorch MPS is unavailable')
         if not hasattr(torch.mps, 'compile_shader'):
             raise RuntimeError('PyTorch does not provide torch.mps.compile_shader')
+        from mujoco_metal.source_identity import compile_metal_shader
         self._device = torch.device('mps')
-        self._library = torch.mps.compile_shader(_kinematics_shader_source())
+        self._library = compile_metal_shader(_kinematics_shader_source(), torch)
         self._kernel = self._library.forward_kinematics
         self._prepare_rows_kernel = self._library.prepare_fk_rows
         packed_i, offsets_i = _pack_fk_constants(host_arrays, _FK_INT_INPUTS, np.int32)

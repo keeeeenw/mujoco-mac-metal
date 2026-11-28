@@ -395,13 +395,13 @@ def test_primal_hessian_shader_uses_compensated_products_and_keeps_true_toleranc
   assert "absolute_scale += (abs(mij) + abs(mij_low))" in shader
   assert "absolute_scale += abs(row_hessian[row])" in shader
   assert "absolute_scale += abs(ccj_get(J, start + a, dof, nv)) * hv_scale;" in shader
-  assert "PrimalFloatPair contribution = primal_pair_product(coefficient, jd);" in shader
+  assert "source_value=primal_hessian_scalar_source_add(source_value,regularizer," in shader
   assert "complete operator result per DOF" in shader
   # Constraint rows may be dense or header-packed CSR. The Hessian operator
   # must obtain both direction words through the canonical accessor and carry
   # the paired row projection into the DOF accumulation.
-  assert "primal_ccj_compensated_dot_pair(\n          J, row, vector, nv)" in shader
-  assert "primal_ccj_compensated_dot_pair(\n          J, row, vector_low, nv)" in shader
+  assert "PrimalFloatPair{ccj_get(J,row,other,nv),ccj_get_lo(J,row,other,nv)}," in shader
+  assert "FlexDD{vector[other],vector_low[other],0}" in shader
 
 
 def _masked_float32_pcg(matrix, rhs, active, mass):
@@ -665,7 +665,8 @@ def test_refreshed_row_residual_subtracts_both_aref_words():
 
   shader = (Path(__file__).parents[1] / "mujoco_metal" / "shaders"
             / "coupled_constraints.metal").read_text()
-  assert "float sum = -aref[row], correction = -aref_low[row];" in shader
+  assert ": -aref_low[row];" in shader
+  assert "primal_pair_neg({aref[row], aref_low ? aref_low[row] : 0.0f})" in shader
 
 
 def test_elliptic_pair_low_force_uses_negative_objective_hessian():

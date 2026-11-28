@@ -65,7 +65,8 @@ class RetainedState:
         self._dummy = _original013_create('constructor.state._precision._dummy', torch.zeros(1, dtype=torch.float32, device=qpos.device))
         self.dims = _original013_create('constructor.state._precision.dims', torch.tensor([self.nq, self.nv, self.batch, 0], dtype=torch.int32, device=qpos.device))
         if qpos.device.type == 'mps':
-            self._library = torch.mps.compile_shader(Path(__file__).with_name('shaders').joinpath('retained_state.metal').read_text())
+            from mujoco_metal.source_identity import compile_metal_shader
+            self._library = compile_metal_shader(Path(__file__).with_name('shaders').joinpath('retained_state.metal').read_text(), torch)
             self._kernel = self._library.reconcile_retained_state
 
     def synchronize(self, qpos, qvel):

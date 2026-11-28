@@ -100,8 +100,9 @@ class MetalEulerIntegration:
         self._torch = torch
         self._device = torch.device('mps')
         from mujoco_metal.metal_kinematics import _SOURCE_MATH_SHADER
+        from mujoco_metal.source_identity import compile_metal_shader
         source = '#define MUJOCO_METAL_SOURCE_MATH_ONLY\n' + _SOURCE_MATH_SHADER.read_text() + '\n#undef MUJOCO_METAL_SOURCE_MATH_ONLY\n' + _SHADER.with_name('position_math.metal').read_text() + _SHADER.read_text()
-        self._library = torch.mps.compile_shader(source)
+        self._library = compile_metal_shader(source, torch)
         self._kernel = self._library.semi_implicit_euler
         self._joint_type = _original013_create('_joint_type', self._device_array(self.model.jnt_type))
         self._joint_qposadr = _original013_create('_joint_qposadr', self._device_array(self.model.jnt_qposadr))

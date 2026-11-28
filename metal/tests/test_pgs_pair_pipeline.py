@@ -216,6 +216,7 @@ def test_cached_dense_pgs_dispatch_binds_prepared_high_low_pair(monkeypatch):
   solver._solver_island_awake_offset = 3
   solver._primal_scratch_floats = nv
   solver._qacc_warmstart_offset = 0
+  solver._equality_jacobian_offset = 4
   solver._aref_low_debug_offset = 0
   solver._regularizer_low_debug_offset = 0
   solver._jacobian_layout = SimpleNamespace(mode=1)
@@ -330,6 +331,7 @@ def test_default_dense_pgs_dispatch_binds_prepared_high_low_pair(monkeypatch):
   solver._solver_island_awake_offset = 3
   solver._primal_scratch_floats = nv
   solver._qacc_warmstart_offset = 0
+  solver._equality_jacobian_offset = 4
   solver._aref_low_debug_offset = 0
   solver._regularizer_low_debug_offset = 0
   solver._jacobian_layout = SimpleNamespace(mode=1)

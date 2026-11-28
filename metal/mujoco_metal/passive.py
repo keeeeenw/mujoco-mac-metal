@@ -180,7 +180,8 @@ class MetalPassiveForces:
         import torch
         self._torch = torch
         self._device = torch.device('mps')
-        self._lib = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._lib = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._lib.passive_joint_force
         self._projection_kernel = self._lib.project_body_wrenches
 

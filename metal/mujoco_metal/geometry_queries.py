@@ -93,7 +93,8 @@ def _library(libccd):
 def _sdf_library(libccd):
     import torch
     from mujoco_metal.coupled_constraints import _coupled_shader_source
-    return torch.mps.compile_shader(_coupled_shader_source(libccd=libccd))
+    from mujoco_metal.source_identity import compile_metal_shader
+    return compile_metal_shader(_coupled_shader_source(libccd=libccd), torch)
 
 class GeometryQueryProgram:
 

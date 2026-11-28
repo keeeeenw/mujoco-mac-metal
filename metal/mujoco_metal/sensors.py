@@ -1084,7 +1084,8 @@ class SensorProgram:
             raise RuntimeError('PyTorch MPS with compile_shader is required')
         self._torch, self.batch_size = (torch, batch_size)
         self._device = torch.device('mps')
-        self._library = torch.mps.compile_shader(_SHADER.read_text().replace('// MUJOCO_METAL_CAMERA_FRAMES', (_SHADER.parent / 'camera_frames.metal').read_text()))
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text().replace('// MUJOCO_METAL_CAMERA_FRAMES', (_SHADER.parent / 'camera_frames.metal').read_text()), torch)
         self._kernel = self._library.evaluate_sensors
         d = self.descriptor
         self._meta = {}
@@ -1446,7 +1447,8 @@ class SensorProgram:
         self._rne_site_lpos = _original013_create('_rne_site_lpos', ftensor(model.site_pos, (max(int(model.nsite), 1), 3)))
         self._rne_act_trn = _original013_create('_rne_act_trn', itensor(np.stack([np.asarray(model.actuator_trntype).reshape(-1), np.asarray(model.actuator_trnid).reshape(-1, 2)[:, 0]], axis=1), (max(int(model.nu), 1), 2)))
         from pathlib import Path as _Path
-        self._rne_lib = torch.mps.compile_shader((_Path(__file__).parent / 'shaders' / 'sensors_rne.metal').read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._rne_lib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'sensors_rne.metal').read_text(), torch)
         self._rne_assemble = self._rne_lib.assemble_cfrc_ext
         self._rne_post = self._rne_lib.rne_post
         self._rne_acc = self._rne_lib.evaluate_acc_sensors

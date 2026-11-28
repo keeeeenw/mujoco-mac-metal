@@ -3559,6 +3559,7 @@ inline float primal_pair_value(PrimalFloatPair value) {
 
 inline device const float* primal_aref_low_view(device const float* debug,
     constant int* dims, int nv, int nr) {
+  if (debug == nullptr || dims[24] <= 0) return nullptr;
   int metadata = dims[24] + nr * 10;
   device const float* solver_scratch = debug + nr * nr + 7 * nr;
   device const float* pair_tail = solver_scratch + dims[metadata + 15];
@@ -3567,11 +3568,13 @@ inline device const float* primal_aref_low_view(device const float* debug,
 
 inline device const float* primal_regularizer_low_view(device const float* debug,
     constant int* dims, int nv, int nr) {
-  return primal_aref_low_view(debug,dims,nv,nr)+max(nr,1)+nv*nr;
+  device const float* base = primal_aref_low_view(debug,dims,nv,nr);
+  return base ? base + max(nr,1) + nv*nr : nullptr;
 }
 inline device const float* primal_friction_low_view(device const float* debug,
     constant int* dims, int nv, int nr) {
-  return primal_regularizer_low_view(debug,dims,nv,nr)+max(nr,1);
+  device const float* base = primal_regularizer_low_view(debug,dims,nv,nr);
+  return base ? base + max(nr,1) : nullptr;
 }
 inline PrimalFloatPair primal_positive_entry_pair(device const float* hi,
     device const float* lo, int index, float minimum) {
@@ -3967,11 +3970,13 @@ inline void primal_refresh_pair_state(device const float* mass,
       local_residual[k] = row_residual[start + k];
       local_residual_low[k] = row_residual_low[start + k];
     }
+    device const float* reg_low = primal_regularizer_low_view(debug,dims,nv,nr);
+    device const float* fric_low = primal_friction_low_view(debug,dims,nv,nr);
     primal_elliptic_force_pair(local_residual, local_residual_low,
         R + start, elliptic_friction + block * 5, dim,
         local_force, local_force_low,
-        primal_regularizer_low_view(debug,dims,nv,nr)+start,
-        primal_friction_low_view(debug,dims,nv,nr)+block*5);
+        reg_low ? reg_low + start : nullptr,
+        fric_low ? fric_low + block * 5 : nullptr);
     for (int k = 0; k < dim; ++k) {
       if (!enabled[start + k]) continue;
       force[start + k] = local_force[k];
@@ -4188,11 +4193,13 @@ inline void primal_hessian_apply_elliptic(device const float* mass,
           local_direction_scale[k] = dir_scale;
         }
       }
+      device const float* reg_low = primal_regularizer_low_view(debug,dims,nv,dims[9]);
+      device const float* fric_low = primal_friction_low_view(debug,dims,nv,dims[9]);
       primal_elliptic_hessian_pair(local_residual, local_residual_low,
           R + start, elliptic_friction + block * 5, dim,
           local_hessian, local_hessian_low,
-          primal_regularizer_low_view(debug,dims,nv,dims[9])+start,
-          primal_friction_low_view(debug,dims,nv,dims[9])+block*5);
+          reg_low ? reg_low + start : nullptr,
+          fric_low ? fric_low + block * 5 : nullptr);
       for (int a = 0; a < dim; ++a) {
         PrimalFloatPair hv_pair = {0.0f, 0.0f};
         for (int b = 0; b < dim; ++b) {
@@ -4772,13 +4779,12 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
       preconditioned[dof] = product_low[dof] = 0.0f;
       continue;
     }
-    if (!isfinite(preconditioned[dof]) || !isfinite(product_low[dof])
-        || primal_float_is_subnormal(preconditioned[dof])
-        || primal_float_is_subnormal(product_low[dof])) {
+    if (!isfinite(preconditioned[dof]) || !isfinite(product_low[dof])) {
       primal_hessian_trace_failure(trace_out, 202,
           preconditioned[dof], product_low[dof]);
       return false;
     }
+    if (primal_float_is_subnormal(product_low[dof])) product_low[dof] = 0.0f;
     precondition_scale = max(precondition_scale,
         max(abs(preconditioned[dof]), abs(product_low[dof])));
   }
@@ -4793,14 +4799,16 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
   // then use that same scale for every later preconditioned residual. This
   // keeps rho and d^T H d representable without changing beta or alpha*d.
   for (int dof = 0; dof < nv; ++dof) {
+    if (primal_float_is_subnormal(preconditioned[dof]))
+      preconditioned[dof] = 0.0f;
     PrimalFloatPair z = primal_pair_divide(
         {preconditioned[dof], product_low[dof]}, {precondition_scale, 0.0f});
-    if (!isfinite(z.hi) || !isfinite(z.lo)
-        || primal_float_is_subnormal(z.hi)
-        || primal_float_is_subnormal(z.lo)) {
+    if (!isfinite(z.hi) || !isfinite(z.lo)) {
       primal_hessian_trace_failure(trace_out, 204, z.hi, z.lo);
       return false;
     }
+    if (primal_float_is_subnormal(z.hi)) z.hi = 0.0f;
+    if (primal_float_is_subnormal(z.lo)) z.lo = 0.0f;
     preconditioned[dof] = direction[dof] = z.hi;
     product_low[dof] = direction_low[dof] = z.lo;
   }
@@ -5001,15 +5009,19 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
       for (int dof = 0; dof < nv; ++dof)
         if (solver_dof_awake(dims, awake_tree, dof)
             && (!partitioned || dof_island[dof] == island)) {
+          if (primal_float_is_subnormal(preconditioned[dof]))
+            preconditioned[dof] = 0.0f;
+          if (primal_float_is_subnormal(product_low[dof]))
+            product_low[dof] = 0.0f;
           PrimalFloatPair z = primal_pair_divide(
               {preconditioned[dof], product_low[dof]},
               {precondition_scale, 0.0f});
-          if (!isfinite(z.hi) || !isfinite(z.lo)
-              || primal_float_is_subnormal(z.hi)
-              || primal_float_is_subnormal(z.lo)) {
+          if (!isfinite(z.hi) || !isfinite(z.lo)) {
             primal_hessian_trace_failure(trace_out, 206, z.hi, z.lo);
             return false;
           }
+          if (primal_float_is_subnormal(z.hi)) z.hi = 0.0f;
+          if (primal_float_is_subnormal(z.lo)) z.lo = 0.0f;
           preconditioned[dof] = direction[dof] = z.hi;
           product_low[dof] = direction_low[dof] = z.lo;
         } else {
@@ -5039,15 +5051,19 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
         preconditioned[dof] = product_low[dof] = 0.0f;
         continue;
       }
+      if (primal_float_is_subnormal(preconditioned[dof]))
+        preconditioned[dof] = 0.0f;
+      if (primal_float_is_subnormal(product_low[dof]))
+        product_low[dof] = 0.0f;
       PrimalFloatPair z = primal_pair_divide(
           {preconditioned[dof], product_low[dof]},
           {precondition_scale, 0.0f});
-      if (!isfinite(z.hi) || !isfinite(z.lo)
-          || primal_float_is_subnormal(z.hi)
-          || primal_float_is_subnormal(z.lo)) {
+      if (!isfinite(z.hi) || !isfinite(z.lo)) {
         primal_hessian_trace_failure(trace_out, 208, z.hi, z.lo);
         return false;
       }
+      if (primal_float_is_subnormal(z.hi)) z.hi = 0.0f;
+      if (primal_float_is_subnormal(z.lo)) z.lo = 0.0f;
       preconditioned[dof] = z.hi;
       product_low[dof] = z.lo;
     }
@@ -5488,7 +5504,7 @@ inline PrimalFloatPair primal_initial_objective_pair(
     PrimalFloatPair r = primal_pair_add(
         primal_ccj_compensated_dot_pair(J, row, acc, nv),
         primal_ccj_compensated_dot_pair(J, row, acc_low, nv));
-    r = primal_pair_add(r, primal_pair_neg({aref[row], aref_low[row]}));
+    r = primal_pair_add(r, primal_pair_neg({aref[row], aref_low ? aref_low[row] : 0.0f}));
     PrimalFloatPair reg = primal_positive_entry_pair(R, R_low, row, 1e-15f);
     PrimalFloatPair inverse = primal_pair_divide({1, 0}, reg);
     bool friction = lo[row] < 0 && hi[row] > 0 && isfinite(lo[row])
@@ -5511,11 +5527,13 @@ inline PrimalFloatPair primal_initial_objective_pair(
       PrimalFloatPair r = primal_pair_add(
           primal_ccj_compensated_dot_pair(J, start + k, acc, nv),
           primal_ccj_compensated_dot_pair(J, start + k, acc_low, nv));
-      r = primal_pair_add(r, primal_pair_neg({aref[start + k], aref_low[start + k]}));
+      r = primal_pair_add(r, primal_pair_neg({aref[start + k], aref_low ? aref_low[start + k] : 0.0f}));
       rhi[k] = r.hi; rlo[k] = r.lo;
     }
     primal_elliptic_force_pair(rhi, rlo, R + start, elliptic_friction + 5 * block,
-        dim, fhi, flo, R_low + start, friction_low + 5 * block);
+        dim, fhi, flo,
+        R_low ? R_low + start : nullptr,
+        friction_low ? friction_low + 5 * block : nullptr);
     // Cone cost is homogeneous of degree two: -r dot force / 2.
     // Huber costs above retain their nonhomogeneous saturation constant.
     for (int k = 0; k < dim; ++k)
@@ -6747,6 +6765,51 @@ kernel void primal_hager_zhang_witness(
 // Pinned MuJoCo CG operates on qacc, preconditions with M^{-1}, uses a
 // safeguarded primal line search, and updates directions with Hager-Zhang.
 // Elliptic contact groups contribute the source-derived cone objective,
+inline void primal_canonicalize_newton_rhs_subnormals(
+    device float* rhs, device float* rhs_low,
+    constant int* dims, device const int* awake_tree,
+    device const int* dof_island, int island, bool partitioned,
+    int nv, float tolerance, float scale) {
+  float g_scale = 0.0f;
+  for (int dof = 0; dof < nv; ++dof) {
+    bool active = solver_dof_awake(dims, awake_tree, dof)
+        && (!partitioned || dof_island[dof] == island);
+    if (!active || !isfinite(rhs[dof]) || !isfinite(rhs_low[dof])) continue;
+    g_scale = max(g_scale, max(abs(rhs[dof]), abs(rhs_low[dof])));
+  }
+  if (!(g_scale >= 1.17549435e-38f) || !isfinite(g_scale)) return;
+  float outer_abs = tolerance / max(scale, 1e-30f);
+  if (!(outer_abs > 0.0f) || !isfinite(outer_abs)) return;
+  for (int dof = 0; dof < nv; ++dof) {
+    bool active = solver_dof_awake(dims, awake_tree, dof)
+        && (!partitioned || dof_island[dof] == island);
+    if (!active) continue;
+    if (primal_float_bits_nonzero(rhs[dof])) {
+      float nh = primal_rhs_normalize_word(rhs[dof], g_scale);
+      float bound_h = primal_float_is_subnormal(rhs[dof])
+          ? 1.17549435e-38f : abs(rhs[dof]);
+      if ((!primal_float_bits_nonzero(nh) || primal_float_is_subnormal(nh))
+          && bound_h <= 1e-6f * outer_abs) {
+        rhs[dof] = 0.0f;
+      }
+    }
+    if (primal_float_bits_nonzero(rhs_low[dof])) {
+      float nl = primal_rhs_normalize_word(rhs_low[dof], g_scale);
+      float bound_l = primal_float_is_subnormal(rhs_low[dof])
+          ? 1.17549435e-38f : abs(rhs_low[dof]);
+      if ((!primal_float_bits_nonzero(nl) || primal_float_is_subnormal(nl))
+          && bound_l <= 1e-6f * outer_abs) {
+        rhs_low[dof] = 0.0f;
+      }
+    }
+    if (!primal_float_bits_nonzero(rhs[dof])
+        && primal_float_bits_nonzero(rhs_low[dof])) {
+      rhs[dof] = rhs_low[dof];
+      rhs_low[dof] = 0.0f;
+    }
+  }
+}
+
 // curvature, and Newton Hessian through the helpers above.
 inline int solve_primal_accel_scalar(device const float* mass,
     device const float* debug, device const float* J,
@@ -6911,6 +6974,9 @@ inline int solve_primal_accel_scalar(device const float* mass,
     residual_out[7] = residual_out[8] = residual_out[9] = 0.0f;
   }
   if (solver_type == 2) {
+    primal_canonicalize_newton_rhs_subnormals(gradient, gradient_low,
+        dims, awake_tree, dof_island, island, partitioned, nv,
+        tolerance, scale);
     if (!primal_hessian_solve_elliptic(mass, L, sparse_mass, debug, high_low,
         J, R, aref, row_hessian,
         dims, awake_tree, enabled, elliptic_member, acc, residual,
@@ -7249,6 +7315,9 @@ inline int solve_primal_accel_scalar(device const float* mass,
             && scale * primal_pair_value(improvement) < tolerance)
         || last_residual < tolerance) break;
     if (solver_type == 2) {
+      primal_canonicalize_newton_rhs_subnormals(gradient, gradient_low,
+          dims, awake_tree, dof_island, island, partitioned, nv,
+          tolerance, scale);
       if (!primal_hessian_solve_elliptic(mass, L, sparse_mass, debug, high_low,
           J, R, aref, row_hessian,
           dims, awake_tree, enabled, elliptic_member, acc, residual,
@@ -9313,6 +9382,7 @@ kernel void solve_coupled_constraints(
   float tol = params[6];
   bool converged = false;
   bool primal_acceleration_output = false;
+  bool dual_refined = false;
   float max_res = 0.0f;
   // Total Newton/CG island iterations this solve; gates post-solve polish
   // (refinement and qacc reconstruction run only on early stops, never on
@@ -9622,6 +9692,7 @@ kernel void solve_coupled_constraints(
             lam[row] = nextf.hi;
             pgs_lambda_low[row] = nextf.lo;
             moved = true;
+            dual_refined = true;
             // Immediate refresh: v += J_row^T delta; rebuild u.
             for (int i = 0; i < nv; ++i) {
               if (!solver_dof_awake(dims, solver_awake_tree, i)) continue;
@@ -10202,7 +10273,8 @@ kernel void solve_coupled_constraints(
   // Mixed systems receive this verified reconstruction independent of the
   // uniformity-gated refinement above: when refinement is skipped, primal
   // multipliers and this mass-solve path are the complete semantics.
-  if (primal_acceleration_output && (solver_type == 1 || solver_type == 2)
+  if (primal_acceleration_output
+      && (solver_type == 2 || (solver_type == 1 && dual_refined))
       && dims[20] >= 0 && solver_max_island_used < maxiter) {
     bool need_recon = false;
     for (int row = 0; row < nr && !need_recon; ++row)
@@ -10229,8 +10301,9 @@ kernel void solve_coupled_constraints(
             if (!solver_dof_awake(dims, solver_awake_tree, k)) continue;
             float mik = solver_mass_entry(mass_world, dbg_pre, dims,
                 solver_awake_tree, world, nv, i, k);
+            float mik_low = solver_operator_mass_low(dbg_pre, dims, nv, i, k, false);
             tpair = primal_pair_add(tpair, primal_pair_product(
-                {mik, 0.0f}, {qfrc[qb + k], paired_qfrc_input
+                {mik, mik_low}, {qfrc[qb + k], paired_qfrc_input
                     ? qfrc[batch * nv + qb + k] : 0.0f}));
           }
         } else {
@@ -10244,8 +10317,9 @@ kernel void solve_coupled_constraints(
           if (!solver_dof_awake(dims, solver_awake_tree, k)) continue;
           float mik = solver_mass_entry(mass_world, dbg_pre, dims,
               solver_awake_tree, world, nv, i, k);
+          float mik_low = solver_operator_mass_low(dbg_pre, dims, nv, i, k, false);
           rpi = primal_pair_add(rpi, primal_pair_product(
-              {mik, 0.0f}, {-out_acc[qb + k], -out_acc[batch * nv + qb + k]}));
+              {mik, mik_low}, {-out_acc[qb + k], -out_acc[batch * nv + qb + k]}));
         }
         float m = abs(rpi.hi) + abs(rpi.lo);
         res_pre = m > res_pre ? m : res_pre;
@@ -10264,8 +10338,9 @@ kernel void solve_coupled_constraints(
               if (!solver_dof_awake(dims, solver_awake_tree, k)) continue;
               float mik = solver_mass_entry(mass_world, dbg_pre, dims,
                   solver_awake_tree, world, nv, i, k);
+              float mik_low = solver_operator_mass_low(dbg_pre, dims, nv, i, k, false);
               target = primal_pair_add(target, primal_pair_product(
-                  {mik, 0.0f}, {qfrc[qb + k], paired_qfrc_input
+                  {mik, mik_low}, {qfrc[qb + k], paired_qfrc_input
                       ? qfrc[batch * nv + qb + k] : 0.0f}));
             }
           } else {
@@ -10293,8 +10368,9 @@ kernel void solve_coupled_constraints(
             if (!solver_dof_awake(dims, solver_awake_tree, k)) continue;
             float mik = solver_mass_entry(mass_world, dbg_pre, dims,
                 solver_awake_tree, world, nv, i, k);
+            float mik_low = solver_operator_mass_low(dbg_pre, dims, nv, i, k, false);
             tpair = primal_pair_add(tpair, primal_pair_product(
-                {mik, 0.0f}, {qfrc[qb + k], paired_qfrc_input
+                {mik, mik_low}, {qfrc[qb + k], paired_qfrc_input
                     ? qfrc[batch * nv + qb + k] : 0.0f}));
           }
         } else {
@@ -10308,8 +10384,9 @@ kernel void solve_coupled_constraints(
           if (!solver_dof_awake(dims, solver_awake_tree, k)) continue;
           float mik = solver_mass_entry(mass_world, dbg_pre, dims,
               solver_awake_tree, world, nv, i, k);
+          float mik_low = solver_operator_mass_low(dbg_pre, dims, nv, i, k, false);
           rpi = primal_pair_add(rpi, primal_pair_product(
-              {mik, 0.0f}, {-x[k], -candidate_low[k]}));
+              {mik, mik_low}, {-x[k], -candidate_low[k]}));
         }
         float m = abs(rpi.hi) + abs(rpi.lo);
         res_post = m > res_post ? m : res_post;

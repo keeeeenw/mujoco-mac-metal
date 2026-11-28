@@ -72,8 +72,9 @@ class DeviceHistory:
         self._parameters = _original013_create('_parameters', torch.as_tensor(params.reshape(-1), device=self.device))
         self._dims = _original013_create('_dims', torch.tensor([self.batch_size, len(info), self.nhistory, self.nu, self.nsensordata], dtype=torch.int32, device=self.device))
         self.device = self._dims.device
+        from mujoco_metal.source_identity import compile_metal_shader
         source = Path(__file__).with_name('shaders').joinpath('history.metal').read_text()
-        self._library = torch.mps.compile_shader(source)
+        self._library = compile_metal_shader(source, torch)
 
     def _validate(self, history, time):
         torch = self._torch

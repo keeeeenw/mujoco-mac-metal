@@ -52,7 +52,8 @@ class MetalDenseSolve:
         self.nv = nv
         self.batch_size = batch_size
         self.nrhs = nrhs
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.dense_spd_solve
         self._pair_kernel = self._library.dense_spd_solve_pair
         self._awake_kernel = self._library.dense_awake_solve
@@ -129,7 +130,7 @@ class MetalDenseSolve:
             solution = self._solution[:self.batch_size * self.nv * self.nrhs].reshape(self.batch_size, self.nv, self.nrhs)
         return (solution, self._status)
 
-    def run_pair_device(self, mass, rhs_hi, rhs_low, *, awake_lists=None, retained=None, retained_low=None, world_mask=None):
+    def run_pair_device(self, mass, rhs_hi, rhs_low, *, awake_lists=None, retained=None, retained_low=None, world_mask=None, mass_low=None):
         """Solve a dense SPD system while retaining a two-word result.
 
     The shader factors the represented mass once, solves both RHS words with
@@ -140,6 +141,8 @@ class MetalDenseSolve:
         self._validate_tensor(mass, 'mass', (self.batch_size, self.nv, self.nv))
         self._validate_tensor(rhs_hi, 'rhs_hi', (self.batch_size, self.nv))
         self._validate_tensor(rhs_low, 'rhs_low', (self.batch_size, self.nv))
+        if mass_low is not None:
+            self._validate_tensor(mass_low, 'mass_low', (self.batch_size, self.nv, self.nv))
         if world_mask is None:
             world_mask = self._all_world_mask
         elif not isinstance(world_mask, self._torch.Tensor) or tuple(world_mask.shape) != (self.batch_size,) or world_mask.dtype != self._torch.int32 or (world_mask.device.type != 'mps') or (not world_mask.is_contiguous()):
@@ -165,9 +168,10 @@ class MetalDenseSolve:
         else:
             ids_arg = counts_arg = self._empty_int
             retained_arg = retained_low_arg = self._empty_input
-        self._pair_dims[2].fill_(int(packed_ids))
+        self._pair_dims[2].fill_(int(packed_ids) | (2 if mass_low is not None else 0))
         self._pair_dims[3].fill_(int(retained is not None))
-        self._pair_kernel(mass.reshape(-1) if self.nv else self._empty_input, rhs_hi.reshape(-1) if self.nv else self._empty_input, rhs_low.reshape(-1) if self.nv else self._empty_input, ids_arg, counts_arg, retained_arg, retained_low_arg, self._factor, self._pair_work, self._solution, self._solution_low, self._status, self._pair_dims, world_mask, threads=(self.batch_size,), group_size=(1,))
+        mass_low_arg = mass_low.reshape(-1) if mass_low is not None and self.nv else self._empty_input
+        self._pair_kernel(mass.reshape(-1) if self.nv else self._empty_input, rhs_hi.reshape(-1) if self.nv else self._empty_input, rhs_low.reshape(-1) if self.nv else self._empty_input, ids_arg, counts_arg, retained_arg, retained_low_arg, self._factor, self._pair_work, self._solution, self._solution_low, self._status, self._pair_dims, world_mask, mass_low_arg, threads=(self.batch_size,), group_size=(1,))
         count = self.batch_size * self.nv
         return (self._solution[:count].reshape(self.batch_size, self.nv), self._solution_low[:count].reshape(self.batch_size, self.nv), self._status)
 
@@ -257,7 +261,8 @@ class MetalFactorizedSolve(MetalDenseSolve):
             raise RuntimeError('PyTorch does not provide torch.mps.compile_shader')
         self._torch, self._device = (torch, torch.device('mps'))
         self.nv, self.batch_size, self.nrhs = (int(nv), int(batch_size), int(nrhs))
-        self._library = torch.mps.compile_shader(_SHADER.with_name('smooth_factor_solve.metal').read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.with_name('smooth_factor_solve.metal').read_text(), torch)
         self._factor = _original013_create('_factor', torch.empty(max(counts['factor'], 1), dtype=torch.float32, device=self._device))
         self._pivots = _original013_create('_pivots', torch.empty(max(counts['pivots'], 1), dtype=torch.int32, device=self._device))
         self._solution = _original013_create('_solution', torch.empty(max(counts['solution'], 1), dtype=torch.float32, device=self._device))

@@ -123,13 +123,14 @@ class MetalSmoothDynamics:
         self.model = self._fk.model
         torch = self._fk._torch
         self._torch = torch
-        self._library = torch.mps.compile_shader(_SHADER.read_text())
+        from mujoco_metal.source_identity import compile_metal_shader
+        self._library = compile_metal_shader(_SHADER.read_text(), torch)
         self._kernel = self._library.dense_mass_matrix
         self._simple_mass_kernel = self._library.compiled_simple_mass
         self._tendon_armature_kernel = self._library.add_tendon_armature
         self._pose_finite_kernel = self._library.pose_finite_status
         self._pose_finite_residual_kernel = self._library.pose_finite_residual_status
-        self._bias_library = torch.mps.compile_shader(_BIAS_SHADER.read_text())
+        self._bias_library = compile_metal_shader(_BIAS_SHADER.read_text(), torch)
         self._bias_kernel = self._bias_library.smooth_bias
         self._bias_deriv_kernel = self._bias_library.smooth_bias_derivative
         self._source_rigid = SourceRigidDynamics(self.model, torch, self._fk._device, np.asarray(model.dof_armature, dtype=np.float64) + arm_fold, _original013_created=_original013_created, _original013_owner=_original013_owner + '._source_rigid' if _original013_owner is not None else None)
