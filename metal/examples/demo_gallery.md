@@ -12,6 +12,7 @@ simulations with CPU MuJoCo reference checks; the clips are not benchmarks.
 | [Friction laboratory](friction_laboratory.md) | Low, medium, and high friction turn sliding into rolling at different rates | Pyramidal condim-3 contact |
 | [Spin-and-Grip arcade](spin_and_grip.md) | A rolling sphere slows, a spinning sphere loses spin, and an actuated press holds and releases a sliding block | Integrated elliptic condim-4/6 torsional and rolling friction; condim-3 press contact |
 | [Sensor scanning rig](scanning_rig.md) | A pan/tilt scanner plots its measured pose and direction | Current-state frame, gyro and velocity sensors |
+| [Optical inspection carousel](optical_inspection.md) | Rotating parts pass under perspective and orthographic `32 × 24` rangefinder cameras | Native camera ray grids, stored step-stage optical depth sensors (`3.41e-5 m` max depth error) and GIF |
 | [Haptic calligraphy](haptic_calligraphy.md) | A two-link arm follows a moving pen target while showing measured position, velocity and force | Native site-feedback FORCE extension and Jacobian-transpose wrench projection |
 | [Cable plotter](cable_plotter.md) | Crossed tendons guide an XY pen around a figure eight | Fixed-joint tendon servos |
 | [Clockwork automaton](clockwork_automaton.md) | Counter-rotating gears and a sequenced pawl | Polynomial joint equality, limits and dry joint friction |

@@ -90,11 +90,19 @@ def _run_device_cpu_standin(torch, kind, endpoint):
   cc.batch_size = b
   cc._has_sdf_contact_pairs = False
   cc._line_search_iterations = 3
-  cc._debug_stride = 40
-  cc._aref_low_debug_offset = nr * nr + 7 * nr + 8 * max(nv, 1) + 2 * max(nr, 1)
+  from mujoco_metal.capacity import solver_debug_layout
+  from mujoco_metal.constraint_jacobian import PackedJacobianLayout
+  debug_layout = solver_debug_layout(nv, nr, d.solver_type, 0, 0, 0, 0, "dense")
+  cc._jacobian_layout = PackedJacobianLayout.create(nr, nv, paired=True)
+  cc._jacobian_pattern = None
+  cc._debug_stride = max(int(debug_layout["final_stride"]), 64)
+  cc._equality_jacobian_offset = int(debug_layout["equality_jacobian_offset"])
+  cc._aref_low_debug_offset = nr * nr + 7 * nr + int(debug_layout["high_low_workspace_offset"]) + 8 * max(nv, 1) + 2 * max(nr, 1)
   cc._regularizer_low_debug_offset = cc._aref_low_debug_offset + max(nr, 1) + nv * nr
   cc._debug_prefix = nr * nr + 7 * nr
   cc._primal_scratch_floats = 4
+  cc._position_refresh_copy_dims = torch.zeros((8,), dtype=torch.int32)
+  cc._final_refresh_trace_dispatch_begin = lambda: None
   cc._solver_island_awake_offset = 0
   cc._solver_island_ntree = 0
   cc._solver_island_nbody = 0
@@ -130,8 +138,8 @@ def _run_device_cpu_standin(torch, kind, endpoint):
   cc._world_mask_offset = 31
   cc._constants["solver_dims"].fill_(1)
   cc._workspace = {
-      "workspace_J": torch.zeros((b * nr * nv,), dtype=torch.float32),
-      "position_cache_J": torch.full((b * nr * nv,), 7.0, dtype=torch.float32),
+      "workspace_J": torch.zeros((b * cc._jacobian_layout.stride_words,), dtype=torch.float32),
+      "position_cache_J": torch.full((b * cc._jacobian_layout.stride_words,), 7.0, dtype=torch.float32),
       "workspace_debug": torch.zeros((b * cc._debug_stride,), dtype=torch.float32),
       "position_current_qvel": torch.zeros((b * nv,), dtype=torch.float32),
       "position_current_cvel": torch.zeros((b * d.nbody * 6,), dtype=torch.float32),
@@ -161,7 +169,8 @@ def _run_device_cpu_standin(torch, kind, endpoint):
 
   def equality_kernel(*args, **kwargs):
     equality_calls.append(args)
-    args[-3][:] = torch.tensor([1., -1.])
+    off = int(cc._jacobian_layout.values_offset)
+    args[-3][off : off + 2] = torch.tensor([1., -1.])
     dbg = args[-2]
     dbg[nr * nr] = 0.25
     dbg[nr * nr + nr] = -0.5

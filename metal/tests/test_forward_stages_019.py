@@ -363,10 +363,10 @@ def test_actuation_control_override_is_temporary_even_on_stage_failure():
 
   fake = SimpleNamespace(_control=torch.tensor([[1.0]]))
 
-  def install_control(self, value):
+  def install_control(self, value, **_):
     self._control.copy_(value)
 
-  def evaluate(self, _record, *, act=None, time=None):
+  def evaluate(self, _record, *, act=None, time=None, **_):
     assert act is None and time is None
     return self._control.clone()
 
@@ -377,7 +377,7 @@ def test_actuation_control_override_is_temporary_even_on_stage_failure():
   torch.testing.assert_close(result, torch.tensor([[7.0]]))
   torch.testing.assert_close(fake._control, torch.tensor([[1.0]]))
 
-  def fail(self, _record, *, act=None, time=None):
+  def fail(self, _record, *, act=None, time=None, **_):
     raise RuntimeError("stage failed")
 
   fake._prepare_forward_actuation_current = MethodType(fail, fake)

@@ -212,7 +212,7 @@ def _fake_component_program(batch, allocations, prepared):
           (np.asarray(value).copy(), kwargs)) or np.asarray(value).copy())
   program._device = "fake-device"
   program._solver_dimension_tensor = lambda: "packed-dimensions"
-  program.prepare_workspace = lambda actual_batch: prepared.append(
+  program.prepare_workspace = lambda actual_batch, **_: prepared.append(
       (actual_batch, program._component_mass_storage,
        program._component_operator_layout_device is not None)) or setattr(
            program, "_workspace", object())
@@ -364,12 +364,16 @@ def _candidate_dispatch_fixture():
       (_ for _ in ()).throw(_StopAfterCommonDispatch()))
   program._common_ccd_rigid_kernel = None
   program._common_ccd_requested = True
+  program._has_mesh_sdf_pairs = False
+  program._has_analytic_sdf_pairs = False
   program._contact_plane_convex_producer = None
   program._contact_kernel = lambda *_, **__: pytest.fail(
       "dispatch should stop at the common kernel witness")
   poses = {
       "geom_pos": _FakeTensor(np.zeros((2, 2, 3), dtype=np.float32)),
       "geom_quat": _FakeTensor(np.zeros((2, 2, 4), dtype=np.float32)),
+      "geom_quat_low": _FakeTensor(np.zeros((2, 2, 4), dtype=np.float32)),
+      "geom_quat_tail": _FakeTensor(np.zeros((2, 2, 4), dtype=np.float32)),
       "geom_pos_low": _FakeTensor(np.zeros((2, 2, 3), dtype=np.float32)),
       "geom_pos_tail": _FakeTensor(np.zeros((2, 2, 3), dtype=np.float32)),
       "geom_xmat": _FakeTensor(np.zeros((2, 2, 9), dtype=np.float32)),
@@ -452,6 +456,11 @@ def test_paired_contact_preflight_rejects_before_candidate_mutation(invalid):
   program._device = torch.device('cpu')
   program.descriptor.nbody = 1
   program.descriptor.nq = 1
+  before = {name: value.array.copy() for name,value in program._workspace.items()}
+  mask_before = program._pair_contact_world_mask.array.copy()
+  for key in list(poses):
+    poses[key] = torch.zeros(poses[key].shape, dtype=torch.float32)
+  mask_t = torch.tensor([1, 0], dtype=torch.int32)
   for name,width in (("body_pos_low",3),("body_pos_tail",3),
                      ("body_quat_low",4),("body_quat_tail",4)):
     poses[name] = torch.zeros((2,1,width))
@@ -461,13 +470,11 @@ def test_paired_contact_preflight_rejects_before_candidate_mutation(invalid):
   elif invalid == "retained_shape": retained = torch.zeros((2,3))
   else: retained = retained.to(torch.float64)
   program._velocity_words_provider = lambda _: retained
-  before = {name: value.array.copy() for name,value in program._workspace.items()}
-  mask_before = program._pair_contact_world_mask.array.copy()
   calls = []
   program._reset_jacobian_write_status = lambda **_: calls.append('status')
   program._clear_jacobian_rows = lambda *_,**__: calls.append('rows')
   with pytest.raises(ValueError,match='body_pos_low|retained state words'):
-    program.generate_candidates(poses,torch.zeros((2,1)),world_mask=mask)
+    program.generate_candidates(poses,torch.zeros((2,1)),world_mask=mask_t)
   assert calls == []
   np.testing.assert_array_equal(program._pair_contact_world_mask.array,mask_before)
   for name,value in before.items():

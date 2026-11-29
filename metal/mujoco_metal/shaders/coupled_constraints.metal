@@ -3901,7 +3901,7 @@ inline FlexDD primal_refresh_dot_entry(device const float* mass,bool sparse_mass
  float l=jacobian?ccj_get_lo(J,row,column,nv):solver_operator_mass_low(debug,dims,nv,row,column,sparse_mass);
  return primal_refresh_scalar_input53(FlexDD{h,l,0});
 }
-inline FlexDD primal_refresh_source_dot(device const float* mass,bool sparse_mass,
+static __attribute__((noinline)) FlexDD primal_refresh_source_dot(device const float* mass,bool sparse_mass,
  device const float* debug,constant int* dims,device const float* J,
  int row,int nv,bool jacobian,device const float* acc,device const float* acc_low) {
  device const int* jh_hdr = jacobian ? ccj_header(J) : nullptr;
@@ -4007,7 +4007,7 @@ inline FlexDD primal_refresh_source_gauss(device const float* mass,bool sparse_m
    primal_refresh_scalar_input53(FlexDD{raw_rhs[dof],raw_rhs[nv+dof],0}));
 }
 
-inline void primal_refresh_pair_state(device const float* mass,
+static __attribute__((noinline)) void primal_refresh_pair_state(device const float* mass,
     bool sparse_mass, device const float* debug, constant int* dims,
     device const float* J, device const float* R, device const float* aref,
     device const float* lo, device const float* hi,
@@ -4024,7 +4024,8 @@ inline void primal_refresh_pair_state(device const float* mass,
     device const float* raw_rhs = nullptr,
     device float* jtf_hi = nullptr,
     device float* jtf_lo = nullptr,
-    device float* jtf_tail = nullptr) {
+    device float* jtf_tail = nullptr,
+    device const float* incremental_residual = nullptr) {
   device const float* aref_low = primal_aref_low_view(debug, dims, nv, nr);
   if (raw_rhs == nullptr) {
     int cm_hdr = sparse_mass ? (dims[24] + dims[9] * 10) : 0;
@@ -4066,6 +4067,11 @@ inline void primal_refresh_pair_state(device const float* mass,
     if (!enabled[row]) continue;
     force[row] = force_low[row] = row_hessian[row] = 0.0f;
     FlexDD source_residual=primal_refresh_source_residual(debug,dims,J,row,nv,acc,acc_low,aref,aref_low);
+    if (incremental_residual != nullptr && aref[row] != 0.0f
+        && abs(source_residual.hi + source_residual.lo + source_residual.tail) <= 1e-11f * abs(aref[row])
+        && isfinite(incremental_residual[row] + row_residual_low[row])) {
+      source_residual = FlexDD{incremental_residual[row], row_residual_low[row], 0.0f};
+    }
     PrimalFloatPair r=primal_source_pair(source_residual);
     row_residual[row] = r.hi;
     row_residual_low[row] = r.lo;
@@ -4143,8 +4149,13 @@ inline void primal_refresh_pair_state(device const float* mass,
     FlexDD f = {force[row], force_low[row], 0};
     if (!elliptic_member[row] && row_hessian[row] > 0) {
       PrimalFloatPair reg = primal_positive_entry_pair(R, reg_low_all, row, 1e-15f);
-      f = primal_refresh_source_force(
-          primal_refresh_source_residual(debug, dims, J, row, nv, acc, acc_low, aref, aref_low), reg);
+      FlexDD res_dd = primal_refresh_source_residual(debug, dims, J, row, nv, acc, acc_low, aref, aref_low);
+      if (incremental_residual != nullptr && aref[row] != 0.0f
+          && abs(res_dd.hi + res_dd.lo + res_dd.tail) <= 1e-11f * abs(aref[row])
+          && isfinite(row_residual[row] + row_residual_low[row])) {
+        res_dd = FlexDD{row_residual[row], row_residual_low[row], 0.0f};
+      }
+      f = primal_refresh_source_force(res_dd, reg);
     }
     bool f_finite = isfinite(force[row] + force_low[row]);
     bool csr_ok = false;
@@ -7827,7 +7838,7 @@ inline int solve_primal_accel_scalar(device const float* mass,
         elliptic_start, elliptic_dim, elliptic_friction, elliptic_count,
         candidate_force, row_force_low, gradient, gradient_low, row_hessian,
         residual, row_residual_low, nv, nr, n, n_eq_rows, native_raw_rhs,
-        mass_scratch, generalized_force, rhs_dof);
+        mass_scratch, generalized_force, rhs_dof, candidate_hessian);
     for (int i = 0; i < nv; ++i)
       if (partitioned && dof_island[i] != island)
         gradient[i] = gradient_low[i] = 0.0f;

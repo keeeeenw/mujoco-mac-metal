@@ -1320,7 +1320,7 @@ static inline CommonCCDEpaResult common_ccd_source_epa(
     int face_capacity, int horizon_capacity, int horizon_stack_capacity,
     thread ContactGeom& contact, device float* epa_support_trace,
     device float* epa_face_trace, thread int& epa_support_count,
-    thread int& epa_face_count, bool triangle_closest_postpass = true) {
+    thread int& epa_face_count, bool triangle_closest_postpass = false) {
   CommonCCDEpaResult out;
   out.distance=flex_dd(3.402823466e+38f);
   out.status=1;
@@ -1574,7 +1574,7 @@ static inline CommonCCDEpaResult common_ccd_source_epa(
           break;
         }
       }
-      if (repeated && (support_id_a>=0 && support_id_b>=0)) break;
+      if (repeated) break;
     }
     if (face_count+3>face_capacity ||
         vertex_count>=vertex_capacity || horizon_capacity<3) {

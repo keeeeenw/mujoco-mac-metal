@@ -2219,3 +2219,54 @@ The 300-step `deformable_cable_cradle` native vs CPU check and fresh GIF
 (`f421e9e1389f6d9612d10335bace55025e44e2416ebab2154c390e9fea8c0635`) pass with
 maximum `qpos` error `2.0581e-7 m`, maximum edge-length error `2.1020e-3 m`,
 and `0.7916 m` lateral excursion. **Milestone 019 is next.**
+
+## Sequential stage API, inverse dynamics, and extension qualification (019) — 2026-11-29
+
+Milestone 019 is accepted for public stage/split-step APIs, inverse dynamics,
+finite-difference transitions, native callback extensions, and all eight pinned
+bundled plugins on Apple Silicon Metal against the installed pinned MuJoCo
+3.10.0 CPU engine (`libmujoco.3.10.0.dylib` and `libsdf_plugin.dylib`), with
+MPS CPU fallback disabled (`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host
+physics fallback. Earlier milestones 005–018 retain their recorded producing
+revisions; Milestone 020 remains open.
+
+Coverage spans:
+- Public stage and split-step entrypoints (`mj_step1`, `mj_step2`,
+  `mj_forwardSkip`, `mj_inverse`, `mj_inverseSkip`, `mj_compareFwdInv`,
+  `mj_rne`, `mj_rnePostConstraint`, `mj_fullM`/`mj_mulM`/`mj_solveM`/`mj_factorM`,
+  object/constraint Jacobians, local-to-global and spatial velocity/acceleration
+  queries, `mjd_transitionFD`/`mjd_inverseFD`, and `mj_getState`/`mj_setState`
+  bitmask groups `PHYSICS`/`FULLPHYSICS`/`INTEGRATION`) with transactional
+  query rollback and zero owned-state corruption on malformed inputs.
+- Device-executed `NativePlugin` (`ACTUATOR`, `SENSOR`, `FORCE`, `PASSIVE`) and
+  `NativeActuatorUserPlugin` (`mjDYN_USER`, `mjGAIN_USER`, `mjBIAS_USER`) /
+  `mjSENS_USER` callback protocols with snapshot/masked-restore state ownership
+  (host global C/Python callback pointers remain explicitly unsupported).
+- All eight pinned MuJoCo 3.10.0 bundled plugins (`mujoco.pid`,
+  `mujoco.elasticity.cable`, `mujoco.sensor.touch_grid`, and
+  `mujoco.sdf.{bolt,bowl,gear,nut,torus}`) lowered directly from compiled
+  `MjModel` plugin instances and evaluated natively on Metal.
+
+Targeted repairs resolved three precision and ABI items uncovered during
+qualification:
+1. Aligned `common_ccd_source_epa` in `common_native_ccd_support.metal` with
+   stock pinned MuJoCo 3.10.0 `engine_collision_gjk.c::epa` stopping
+   (`upper - lower < tolerance` and discrete repeat-feature exit without
+   post-pass face replacement), restoring exact 30-contact represented-state
+   heightfield–mesh parity (`<= 6e-6`).
+2. Preserved incremental `mju_addToScl(ctx.Jaref, ctx.Jv, alpha, nefc)` row
+   residuals in `primal_refresh_pair_state` (`coupled_constraints.metal`,
+   marked `noinline`) when `J * qacc` cancels `aref` below `1e-11 * |aref|` on
+   `mjMINVAL`-regularized (`R = 1e-15`) spatial-tendon limits, matching pinned
+   CPU `efc_force = 296.0526` (`rtol < 2e-5`).
+3. Expanded synthetic `poses` test fixtures in `pinned_pose_abi.py` to emit
+   3-word `(high, low, tail)` `joint_anchor` and `joint_axis` planes matching
+   the production kinematics ABI.
+
+All 62 Milestone 019 test suites (1,008 host checks and 658 native GPU checks)
+plus all 3 end-to-end checks in `test_api_extensions_qualification_019.py` pass
+with zero failures. Both Milestone 019 demos pass native vs CPU verification:
+200-step `haptic_calligraphy` (`max_qpos_error = 1.5809e-8`,
+`max_world_sensor_error = 5.8703e-8`) and 160-step `optical_inspection`
+(`max_qpos_error = 2.7045e-8`, `max_depth_error = 3.4060e-5 m`). **Milestone 020
+is next.**

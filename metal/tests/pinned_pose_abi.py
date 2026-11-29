@@ -22,9 +22,9 @@ def pinned_pose_abi(data, device="cpu"):
     tail = (remainder - low.astype(np.float64)).astype(np.float32)
     return tensor(high), tensor(low), tensor(tail)
 
-  result = {"joint_anchor": tensor(data.xanchor),
-            "joint_axis": tensor(data.xaxis)}
-  values = {"body_pos": data.xpos, "body_quat": data.xquat,
+  result = {}
+  values = {"joint_anchor": data.xanchor, "joint_axis": data.xaxis,
+            "body_pos": data.xpos, "body_quat": data.xquat,
             "inertial_pos": data.xipos, "geom_pos": data.geom_xpos,
             "site_pos": data.site_xpos, "geom_xmat": data.geom_xmat}
   for prefix, matrices in (("inertial", data.ximat),
