@@ -99,6 +99,7 @@
   "shaders/coupled_constraints_cwt.metal",
   "shaders/coupled_constraints_dtr.metal",
   "shaders/equality_assembly.metal",
+  "shaders/flex_bvh_select.metal",
   "shaders/flex_common_pair.metal",
   "shaders/flex_contact.metal",
   "shaders/flex_contact_rows.metal",

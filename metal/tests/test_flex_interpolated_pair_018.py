@@ -699,8 +699,17 @@ def test_native_public_articulated_interpolated_pair_B2_lifecycle(
 
   model, qpos, qvel, refs, _ = _articulated_interpolated_pair_fixture(
       jacobian, heterogeneous=heterogeneous)
+  ref_model = model
+  if heterogeneous and jacobian == "sparse":
+    # Pinned MuJoCo 3.10.0 engine_core_constraint.c:1662 passes
+    # jacdifr = jacdif + 3*nv while sparse mj_jacSum packs rotational rows at
+    # jacdif + 3*NV (48 < 51 here), reading shifted/uninitialized arena slots
+    # (fixed upstream in 3.14). Keep MetalSimulation on mjJAC_SPARSE while
+    # evaluating the uncorrupted CPU reference rows with mjJAC_DENSE.
+    ref_model, _, _, refs, _ = _articulated_interpolated_pair_fixture(
+        "dense", heterogeneous=True)
   descriptor = lower_flex_contacts(model)
-  expected = [_expected_pair_contacts(model, data, descriptor) for data in refs]
+  expected = [_expected_pair_contacts(ref_model, data, descriptor) for data in refs]
   assert [len(x) for x in expected] == [22, 0]
   sim = _model_scaled_simulation(model, qpos, qvel)
   initial_system = sim.assembled_system(recompute=True)
@@ -723,7 +732,7 @@ def test_native_public_articulated_interpolated_pair_B2_lifecycle(
   native_pos = contact_result["pos"].detach().cpu().numpy()
   native_frame = contact_result["frame"].detach().cpu().numpy()
   for env, data in enumerate(refs):
-    cpu_j = _dense_efc_jacobian(model, data)
+    cpu_j = _dense_efc_jacobian(ref_model, data)
     for slot, contact in expected[env].items():
       row = flex_base + int(descriptor.row_start[slot])
       span = int(descriptor.row_span[slot])
@@ -762,7 +771,7 @@ def test_native_public_articulated_interpolated_pair_B2_lifecycle(
   native_passive = sim._flex._qfrc_passive.detach().cpu().numpy()
   cpu_force, cpu_passive = [], []
   for data in refs:
-    mujoco.mj_step(model, data)
+    mujoco.mj_step(ref_model, data)
     cpu_force.append(np.asarray(data.qfrc_constraint, np.float32))
     cpu_passive.append(np.asarray(data.qfrc_passive, np.float32))
   cpu_force, cpu_passive = np.stack(cpu_force), np.stack(cpu_passive)
@@ -774,7 +783,7 @@ def test_native_public_articulated_interpolated_pair_B2_lifecycle(
   for _ in range(3):
     np.testing.assert_array_equal(sim.step().detach().cpu().numpy(), [0, 0])
     for data in refs:
-      mujoco.mj_step(model, data)
+      mujoco.mj_step(ref_model, data)
   endpoint = sim.state.snapshot()
   for env, data in enumerate(refs):
     np.testing.assert_allclose(endpoint.qpos[env], data.qpos,

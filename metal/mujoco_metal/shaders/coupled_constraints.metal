@@ -1998,6 +1998,16 @@ inline float primal_accel_eval_scalar(device const float* mass,
     gradient[i] = 0.0f;
   }
   float cost = 0.0f;
+  device const int* j_hdr_eval = ccj_header(J);
+  bool j_eval_valid = ccj_header_valid(j_hdr_eval, j_hdr_eval[3], nv);
+  bool j_eval_dense = j_eval_valid && j_hdr_eval[2] == CCJ_DENSE;
+  bool j_eval_csr = j_eval_valid && j_hdr_eval[2] == CCJ_CSR;
+  bool j_eval_has_lo = j_eval_valid && ccj_has_lo_plane(j_hdr_eval);
+  int j_eval_val = j_eval_valid ? j_hdr_eval[8] : 0;
+  int j_eval_nnz = j_eval_valid ? j_hdr_eval[5] : 0;
+  int j_eval_nv = j_eval_valid ? j_hdr_eval[4] : nv;
+  device const int* j_eval_rp = j_eval_csr ? (reinterpret_cast<device const int*>(J) + j_hdr_eval[6]) : nullptr;
+  device const int* j_eval_cols = j_eval_csr ? (reinterpret_cast<device const int*>(J) + j_hdr_eval[7]) : nullptr;
   for (int row = 0; row < n; ++row) {
     residual[row] = 0.0f;
     force[row] = 0.0f;
@@ -2008,8 +2018,27 @@ inline float primal_accel_eval_scalar(device const float* mass,
         ? (row_residual_low == nullptr ? 0.0f : row_residual_low[row])
         : -aref_low[row];
     if (!incremental_state) {
-      for (int dof = 0; dof < nv; ++dof)
-        primal_compensated_product_add_eff(ccj_get(J, row, dof, nv), ccj_get_lo(J, row, dof, nv), acc[dof], rsum, correction);
+      bool csr_ok = false;
+      int rlo = 0, rhi = 0;
+      if (j_eval_csr && row < j_hdr_eval[3]) {
+        rlo = j_eval_rp[row]; rhi = j_eval_rp[row + 1];
+        csr_ok = rlo >= 0 && rhi >= rlo && rhi <= j_eval_nnz;
+        for (int s = rlo; csr_ok && s < rhi; ++s)
+          if (j_eval_cols[s] < 0 || j_eval_cols[s] >= j_eval_nv || (s > rlo && j_eval_cols[s] <= j_eval_cols[s - 1])) csr_ok = false;
+        for (int k = 0; csr_ok && k < nv; ++k) if (!isfinite(acc[k])) csr_ok = false;
+      }
+      bool dense_ok = !csr_ok && j_eval_dense && row < j_hdr_eval[3];
+      int rb = dense_ok ? (j_eval_val + row * j_eval_nv) : 0;
+      int rb_lo = (dense_ok && j_eval_has_lo) ? (j_eval_val + j_eval_nnz + row * j_eval_nv) : -1;
+      int cnt = csr_ok ? (rhi - rlo) : nv;
+      for (int t = 0; t < cnt; ++t) {
+        int dof = csr_ok ? j_eval_cols[rlo + t] : t;
+        float jh = csr_ok ? J[j_eval_val + rlo + t] : (dense_ok ? J[rb + t] : ccj_get(J, row, t, nv));
+        float jl = csr_ok ? (j_eval_has_lo ? J[j_eval_val + j_eval_nnz + rlo + t] : 0.0f)
+                          : (dense_ok ? (rb_lo >= 0 ? J[rb_lo + t] : 0.0f) : ccj_get_lo(J, row, t, nv));
+        if (csr_ok || jh != 0.0f || jl != 0.0f || !isfinite(acc[dof]))
+          primal_compensated_product_add_eff(jh, jl, acc[dof], rsum, correction);
+      }
     }
     float r = rsum + correction;
     residual[row] = r;
@@ -2072,8 +2101,22 @@ inline float primal_accel_eval_scalar(device const float* mass,
   for (int dof = 0; dof < nv; ++dof) {
     float sum = 0.0f, correction = 0.0f;
     for (int row = 0; row < n; ++row)
-      if (enabled[row] && force[row] != 0.0f)
-        primal_compensated_product_add_eff(ccj_get(J, row, dof, nv), ccj_get_lo(J, row, dof, nv), force[row], sum, correction);
+      if (enabled[row] && force[row] != 0.0f) {
+        bool dense_ok = j_eval_dense && row < j_hdr_eval[3];
+        if (!dense_ok && j_eval_csr && row < j_hdr_eval[3] && isfinite(force[row])) {
+          int rlo = j_eval_rp[row], rhi = j_eval_rp[row + 1];
+          if (rlo >= 0 && rhi >= rlo && rhi <= j_eval_nnz) {
+            if (rlo == rhi) continue;
+            int cfirst = j_eval_cols[rlo], clast = j_eval_cols[rhi - 1];
+            if (cfirst >= 0 && clast < j_eval_nv && cfirst <= clast && (dof < cfirst || dof > clast)) continue;
+          }
+        }
+        int idx = dense_ok ? (row * j_eval_nv + dof) : 0;
+        float jh = dense_ok ? J[j_eval_val + idx] : ccj_get(J, row, dof, nv);
+        float jl = dense_ok ? (j_eval_has_lo ? J[j_eval_val + j_eval_nnz + idx] : 0.0f) : ccj_get_lo(J, row, dof, nv);
+        if (jh != 0.0f || jl != 0.0f || !isfinite(force[row]))
+          primal_compensated_product_add_eff(jh, jl, force[row], sum, correction);
+      }
     generalized_force[dof] = sum + correction;
   }
   for (int dof = 0; dof < nv; ++dof) gradient[dof] -= generalized_force[dof];
@@ -3861,10 +3904,81 @@ inline FlexDD primal_refresh_dot_entry(device const float* mass,bool sparse_mass
 inline FlexDD primal_refresh_source_dot(device const float* mass,bool sparse_mass,
  device const float* debug,constant int* dims,device const float* J,
  int row,int nv,bool jacobian,device const float* acc,device const float* acc_low) {
+ device const int* jh_hdr = jacobian ? ccj_header(J) : nullptr;
+ bool j_valid = jacobian && ccj_header_valid(jh_hdr, jh_hdr[3], nv) && row >= 0 && row < jh_hdr[3];
+ bool j_dense = j_valid && jh_hdr[2] == CCJ_DENSE;
+ bool j_csr = j_valid && jh_hdr[2] == CCJ_CSR;
+ bool j_has_lo = j_valid && ccj_has_lo_plane(jh_hdr);
+ int j_val_off = j_valid ? jh_hdr[8] : 0;
+ int j_nnz = j_valid ? jh_hdr[5] : 0;
+ int j_nv = j_valid ? jh_hdr[4] : nv;
+ device const int* j_cols = j_csr ? (reinterpret_cast<device const int*>(J) + jh_hdr[7]) : nullptr;
+ int csr_pos = 0, csr_end = 0;
+ if (j_csr) {
+  device const int* j_rp = reinterpret_cast<device const int*>(J) + jh_hdr[6];
+  int rlo = j_rp[row], rhi = j_rp[row + 1];
+  if (rlo >= 0 && rhi >= rlo && rhi <= j_nnz) {
+   for (int s = rlo; s < rhi; ++s)
+    if (j_cols[s] < 0 || j_cols[s] >= j_nv || (s > rlo && j_cols[s] <= j_cols[s - 1])) { j_csr = false; break; }
+   csr_pos = rlo; csr_end = rhi;
+  } else j_csr = false;
+ }
+ int cm_width = 0, cm_pos = 0;
+ device const int* cm_dofs = nullptr;
+ device const float* cm_mass_row = nullptr;
+ device const float* cm_low_row = nullptr;
+ bool cm_fast = !jacobian && sparse_mass;
+ if (cm_fast) {
+  int cm_hdr = dims[24] + dims[9] * 10;
+  int cm_nc = dims[cm_hdr], cm_loff = dims[cm_hdr + 3];
+  device const int* cm_lay = reinterpret_cast<device const int*>(debug) + cm_loff;
+  int ci = (row >= 0 && row < nv) ? cm_lay[2 * cm_nc + 1 + nv + row] : -1;
+  int li = (row >= 0 && row < nv) ? cm_lay[2 * cm_nc + 1 + 2 * nv + row] : -1;
+  if (ci >= 0 && ci < cm_nc) {
+   int begin = cm_lay[ci], w = cm_lay[ci + 1] - begin;
+   if (li >= 0 && li < w) {
+    int boff = cm_lay[cm_nc + 1 + nv + ci] + li * w;
+    cm_width = w;
+    cm_dofs = cm_lay + cm_nc + 1 + begin;
+    cm_mass_row = debug + cm_loff + 2 * cm_nc + 1 + 3 * nv + boff;
+    cm_low_row = ((dims[7] & 512) != 0) ? (debug + dims[cm_hdr + 21] + boff) : nullptr;
+   }
+  }
+ }
  FlexDD lane[4];for(int k=0;k<4;k++)lane[k]=FlexDD{0,0,0};int i=0;
- for(;i<=nv-4;i+=4)for(int k=0;k<4;k++)lane[k]=flex_dd_source_fma(
-   primal_refresh_dot_entry(mass,sparse_mass,debug,dims,J,row,i+k,nv,jacobian),
-   primal_refresh_scalar_input53(FlexDD{acc[i+k],acc_low[i+k],0}),lane[k]);
+ for(;i<=nv-4;i+=4)for(int k=0;k<4;k++){
+  int col = i + k;
+  float eh = 0.0f, el = 0.0f;
+  if (jacobian) {
+   if (j_dense) {
+    int idx = row * j_nv + col;
+    eh = J[j_val_off + idx];
+    el = j_has_lo ? J[j_val_off + j_nnz + idx] : 0.0f;
+   } else if (j_csr) {
+    while (csr_pos < csr_end && j_cols[csr_pos] < col) ++csr_pos;
+    if (csr_pos < csr_end && j_cols[csr_pos] == col) {
+     eh = J[j_val_off + csr_pos];
+     el = j_has_lo ? J[j_val_off + j_nnz + csr_pos] : 0.0f;
+    }
+   } else if (j_valid) {
+    eh = ccj_get(J, row, col, nv);
+    el = ccj_get_lo(J, row, col, nv);
+   }
+  } else if (cm_fast) {
+   while (cm_pos < cm_width && cm_dofs[cm_pos] < col) ++cm_pos;
+   if (cm_pos < cm_width && cm_dofs[cm_pos] == col) {
+    eh = cm_mass_row[cm_pos];
+    el = cm_low_row ? cm_low_row[cm_pos] : 0.0f;
+   }
+  } else {
+   eh = mass[row * nv + col];
+   el = solver_operator_mass_low(debug, dims, nv, row, col, false);
+  }
+  if (eh == 0.0f && el == 0.0f && isfinite(acc[col] + acc_low[col])) continue;
+  lane[k]=flex_dd_source_fma(
+    primal_refresh_scalar_input53(FlexDD{eh,el,0}),
+    primal_refresh_scalar_input53(FlexDD{acc[col],acc_low[col],0}),lane[k]);
+ }
  FlexDD sum=flex_dd_source_add(flex_dd_source_add(lane[0],lane[2]),flex_dd_source_add(lane[1],lane[3]));
  int count=nv-i;
  if(count==1)return flex_dd_source_fma(primal_refresh_dot_entry(mass,sparse_mass,debug,dims,J,row,i,nv,jacobian),primal_refresh_scalar_input53(FlexDD{acc[i],acc_low[i],0}),sum);
@@ -3906,43 +4020,53 @@ inline void primal_refresh_pair_state(device const float* mass,
     device float* force, device float* force_low,
     device float* gradient, device float* gradient_low,
     device float* row_hessian, device float* row_residual,
-    device float* row_residual_low, int nv, int nr, int n, int n_eq_rows, device const float* raw_rhs = nullptr) {
+    device float* row_residual_low, int nv, int nr, int n, int n_eq_rows,
+    device const float* raw_rhs = nullptr,
+    device float* jtf_hi = nullptr,
+    device float* jtf_lo = nullptr,
+    device float* jtf_tail = nullptr) {
   device const float* aref_low = primal_aref_low_view(debug, dims, nv, nr);
-  for (int dof = 0; dof < nv; ++dof) {
-    float value = 0.0f, correction = 0.0f;
-    for (int other = 0; other < nv; ++other) {
-      float entry = sparse_mass
-          ? solver_component_mass_entry(debug, dims, nv, dof, other)
-          : mass[dof * nv + other];
-      float entry_low = solver_operator_mass_low(debug, dims, nv, dof, other, sparse_mass);
-      primal_compensated_product_add_eff(entry, entry_low, acc[other], value, correction);
-      primal_compensated_product_add_eff(entry, entry_low, acc_low[other], value, correction);
-      primal_compensated_product_add_eff(-entry, -entry_low, q0[other], value, correction);
-      primal_compensated_product_add_eff(-entry, -entry_low, q0_low[other], value, correction);
+  if (raw_rhs == nullptr) {
+    int cm_hdr = sparse_mass ? (dims[24] + dims[9] * 10) : 0;
+    int cm_nc = sparse_mass ? dims[cm_hdr] : 0;
+    int cm_loff = sparse_mass ? dims[cm_hdr + 3] : 0;
+    device const int* cm_lay = sparse_mass ? (reinterpret_cast<device const int*>(debug) + cm_loff) : nullptr;
+    device const float* cm_mass = sparse_mass ? (debug + cm_loff + 2 * cm_nc + 1 + 3 * nv) : nullptr;
+    device const float* cm_low = (sparse_mass && (dims[7] & 512) != 0) ? (debug + dims[cm_hdr + 21]) : nullptr;
+    for (int dof = 0; dof < nv; ++dof) {
+      float value = 0.0f, correction = 0.0f;
+      int begin = 0, boff = 0, cnt = nv;
+      if (sparse_mass) {
+        int ci = cm_lay[2 * cm_nc + 1 + nv + dof];
+        int li = cm_lay[2 * cm_nc + 1 + 2 * nv + dof];
+        cnt = 0;
+        if (ci >= 0 && ci < cm_nc) {
+          begin = cm_lay[ci];
+          int w = cm_lay[ci + 1] - begin;
+          if (li >= 0 && li < w) { boff = cm_lay[cm_nc + 1 + nv + ci] + li * w; cnt = w; }
+        }
+      }
+      for (int t = 0; t < cnt; ++t) {
+        int other = sparse_mass ? cm_lay[cm_nc + 1 + begin + t] : t;
+        float entry = sparse_mass ? cm_mass[boff + t] : mass[dof * nv + other];
+        float entry_low = sparse_mass ? (cm_low ? cm_low[boff + t] : 0.0f)
+                                      : solver_operator_mass_low(debug, dims, nv, dof, other, false);
+        primal_compensated_product_add_eff(entry, entry_low, acc[other], value, correction);
+        primal_compensated_product_add_eff(entry, entry_low, acc_low[other], value, correction);
+        primal_compensated_product_add_eff(-entry, -entry_low, q0[other], value, correction);
+        primal_compensated_product_add_eff(-entry, -entry_low, q0_low[other], value, correction);
+      }
+      PrimalFloatPair g = primal_pair_renormalize(value, correction);
+      gradient[dof] = g.hi;
+      gradient_low[dof] = g.lo;
     }
-    PrimalFloatPair g = primal_pair_renormalize(value, correction);
-    if(raw_rhs!=nullptr)g=primal_source_pair(primal_refresh_source_gauss(mass,sparse_mass,debug,dims,dof,nv,acc,acc_low,raw_rhs));
-    gradient[dof] = g.hi;
-    gradient_low[dof] = g.lo;
   }
 
   for (int row = 0; row < n; ++row) {
-    // Per-island ownership: enabled is the current island's row mask, and
-    // force_low/row_residual_low alias retained multiplier/residual planes.
-    // Clearing or writing disabled rows here would erase earlier islands'
-    // retained low words (later islands run the same refresh). Globally
-    // inactive rows keep the stage-7 zeros (both planes are zeroed for all
-    // nr rows before the island loop); scratch force/row_hessian for
-    // disabled rows is never read (all consumers check enabled).
     if (!enabled[row]) continue;
     force[row] = force_low[row] = row_hessian[row] = 0.0f;
-    // The pair represents aref_hi + aref_low, so J*qacc - aref must
-    // subtract both words.  Keeping the low word positive here doubles its
-    // contribution and perturbs the refreshed gradient after each accepted
-    // line-search update.
     FlexDD source_residual=primal_refresh_source_residual(debug,dims,J,row,nv,acc,acc_low,aref,aref_low);
     PrimalFloatPair r=primal_source_pair(source_residual);
-    // Retained-plane writes stay island-scoped (see clear above).
     row_residual[row] = r.hi;
     row_residual_low[row] = r.lo;
     if (elliptic_member[row]) continue;
@@ -4002,19 +4126,57 @@ inline void primal_refresh_pair_state(device const float* mass,
   }
 
   for (int dof = 0; dof < nv; ++dof) {
-    FlexDD gauss={gradient[dof],gradient_low[dof],0};
-    if(raw_rhs!=nullptr)gauss=primal_refresh_source_gauss(mass,sparse_mass,debug,dims,dof,nv,acc,acc_low,raw_rhs);
-    FlexDD jtforce={0,0,0};
-    for (int row = 0; row < n; ++row) if (enabled[row]) {
-      FlexDD f={force[row],force_low[row],0};
-      if(!elliptic_member[row] && row_hessian[row]>0) {
-        PrimalFloatPair reg=primal_positive_entry_pair(R,
-            primal_regularizer_low_view(debug,dims,nv,nr),row,1e-15f);
-        f=primal_refresh_source_force(primal_refresh_source_residual(debug,dims,J,row,nv,acc,acc_low,aref,aref_low),reg);
-      }
-      jtforce=flex_dd_source_fma(primal_refresh_scalar_input53(FlexDD{ccj_get(J,row,dof,nv),ccj_get_lo(J,row,dof,nv),0}),f,jtforce);
+    jtf_hi[dof] = 0.0f; jtf_lo[dof] = 0.0f; jtf_tail[dof] = 0.0f;
+  }
+  device const int* jh_hdr = ccj_header(J);
+  bool j_valid = ccj_header_valid(jh_hdr, jh_hdr[3], nv);
+  bool j_dense = j_valid && jh_hdr[2] == CCJ_DENSE;
+  bool j_csr = j_valid && jh_hdr[2] == CCJ_CSR;
+  bool j_has_lo = j_valid && ccj_has_lo_plane(jh_hdr);
+  int j_val_off = j_valid ? jh_hdr[8] : 0;
+  int j_nnz = j_valid ? jh_hdr[5] : 0;
+  int j_nv = j_valid ? jh_hdr[4] : nv;
+  device const int* j_rp = j_csr ? (reinterpret_cast<device const int*>(J) + jh_hdr[6]) : nullptr;
+  device const int* j_cols = j_csr ? (reinterpret_cast<device const int*>(J) + jh_hdr[7]) : nullptr;
+  device const float* reg_low_all = primal_regularizer_low_view(debug, dims, nv, nr);
+  for (int row = 0; row < n; ++row) if (enabled[row]) {
+    FlexDD f = {force[row], force_low[row], 0};
+    if (!elliptic_member[row] && row_hessian[row] > 0) {
+      PrimalFloatPair reg = primal_positive_entry_pair(R, reg_low_all, row, 1e-15f);
+      f = primal_refresh_source_force(
+          primal_refresh_source_residual(debug, dims, J, row, nv, acc, acc_low, aref, aref_low), reg);
     }
-    PrimalFloatPair g=primal_source_pair(flex_dd_source_sub(gauss,jtforce));
+    bool f_finite = isfinite(force[row] + force_low[row]);
+    bool csr_ok = false;
+    int rlo = 0, rhi = 0;
+    if (j_csr && row < jh_hdr[3] && f_finite) {
+      rlo = j_rp[row]; rhi = j_rp[row + 1];
+      csr_ok = rlo >= 0 && rhi >= rlo && rhi <= j_nnz;
+      for (int s = rlo; csr_ok && s < rhi; ++s)
+        if (j_cols[s] < 0 || j_cols[s] >= j_nv || (s > rlo && j_cols[s] <= j_cols[s - 1])) csr_ok = false;
+    }
+    bool dense_ok = !csr_ok && j_dense && row < jh_hdr[3];
+    int rb = dense_ok ? (j_val_off + row * j_nv) : 0;
+    int rb_lo = (dense_ok && j_has_lo) ? (j_val_off + j_nnz + row * j_nv) : -1;
+    int cnt = csr_ok ? (rhi - rlo) : nv;
+    for (int t = 0; t < cnt; ++t) {
+      int dof = csr_ok ? j_cols[rlo + t] : t;
+      float jh = csr_ok ? J[j_val_off + rlo + t] : (dense_ok ? J[rb + t] : ccj_get(J, row, t, nv));
+      float jl = csr_ok ? (j_has_lo ? J[j_val_off + j_nnz + rlo + t] : 0.0f)
+                        : (dense_ok ? (rb_lo >= 0 ? J[rb_lo + t] : 0.0f) : ccj_get_lo(J, row, t, nv));
+      if (jh == 0.0f && jl == 0.0f && f_finite) continue;
+      FlexDD upd = flex_dd_source_fma(
+          primal_refresh_scalar_input53(FlexDD{jh, jl, 0}), f,
+          FlexDD{jtf_hi[dof], jtf_lo[dof], jtf_tail[dof]});
+      jtf_hi[dof] = upd.hi; jtf_lo[dof] = upd.lo; jtf_tail[dof] = upd.tail;
+    }
+  }
+  for (int dof = 0; dof < nv; ++dof) {
+    FlexDD gauss = raw_rhs != nullptr
+        ? primal_refresh_source_gauss(mass, sparse_mass, debug, dims, dof, nv, acc, acc_low, raw_rhs)
+        : FlexDD{gradient[dof], gradient_low[dof], 0};
+    PrimalFloatPair g = primal_source_pair(flex_dd_source_sub(
+        gauss, FlexDD{jtf_hi[dof], jtf_lo[dof], jtf_tail[dof]}));
     gradient[dof] = g.hi;
     gradient_low[dof] = g.lo;
   }
@@ -4072,13 +4234,34 @@ inline void primal_mass_product_pair(device const float* mass,
     bool sparse_mass, device const float* debug, constant int* dims,
     device const float* vector, device const float* vector_low,
     device float* product, device float* product_low, int nv) {
+  bool use_cm = sparse_mass;
+  for (int k = 0; use_cm && k < nv; ++k)
+    if (!isfinite(vector[k] + vector_low[k])) use_cm = false;
+  int cm_hdr = use_cm ? (dims[24] + dims[9] * 10) : 0;
+  int cm_nc = use_cm ? dims[cm_hdr] : 0;
+  int cm_loff = use_cm ? dims[cm_hdr + 3] : 0;
+  device const int* cm_lay = use_cm ? (reinterpret_cast<device const int*>(debug) + cm_loff) : nullptr;
+  device const float* cm_mass = use_cm ? (debug + cm_loff + 2 * cm_nc + 1 + 3 * nv) : nullptr;
+  device const float* cm_low = (use_cm && (dims[7] & 512) != 0) ? (debug + dims[cm_hdr + 21]) : nullptr;
   for (int i = 0; i < nv; ++i) {
     float sum = 0.0f, correction = 0.0f;
-    for (int j = 0; j < nv; ++j) {
-      float entry = sparse_mass
-          ? solver_component_mass_entry(debug, dims, nv, i, j)
-          : mass[i * nv + j];
-      float entry_low = solver_operator_mass_low(debug, dims, nv, i, j, sparse_mass);
+    int begin = 0, boff = 0, cnt = nv;
+    if (use_cm) {
+      int ci = cm_lay[2 * cm_nc + 1 + nv + i];
+      int li = cm_lay[2 * cm_nc + 1 + 2 * nv + i];
+      cnt = 0;
+      if (ci >= 0 && ci < cm_nc) {
+        begin = cm_lay[ci];
+        int w = cm_lay[ci + 1] - begin;
+        if (li >= 0 && li < w) { boff = cm_lay[cm_nc + 1 + nv + ci] + li * w; cnt = w; }
+      }
+    }
+    for (int t = 0; t < cnt; ++t) {
+      int j = use_cm ? cm_lay[cm_nc + 1 + begin + t] : t;
+      float entry = use_cm ? cm_mass[boff + t]
+                           : (sparse_mass ? solver_component_mass_entry(debug, dims, nv, i, j) : mass[i * nv + j]);
+      float entry_low = use_cm ? (cm_low ? cm_low[boff + t] : 0.0f)
+                               : solver_operator_mass_low(debug, dims, nv, i, j, sparse_mass);
       primal_compensated_product_add_eff(entry, entry_low, vector[j], sum, correction);
       primal_compensated_product_add_eff(entry, entry_low, vector_low[j], sum, correction);
     }
@@ -4113,6 +4296,252 @@ inline FlexDD primal_hessian_scalar_source_add(FlexDD sum,
       FlexDD{jacobian.hi,jacobian.lo,0});
   return flex_dd_source_fma(coefficient,projection,sum);
 }
+inline void primal_hessian_apply_elliptic_row_major(device const float* mass,
+    bool sparse_mass, device const float* debug, constant int* dims,
+    device const float* J, device const float* R, device const float* aref,
+    device const float* row_hessian, device const int* enabled,
+    device const int* elliptic_member, device const float* acc,
+    device const float* row_residual,
+    device const float* row_residual_low,
+    device const int* elliptic_start, device const int* elliptic_dim,
+    device const float* elliptic_friction, int elliptic_count,
+    device const float* vector, device const float* vector_low,
+    device float* product, device float* product_low,
+    device const int* awake_tree,
+    device const int* dof_island, int island, bool partitioned,
+    int nv, int n, device float* product_scale,
+    device float* product_tail,
+    device float* ell_val,
+    device float* ell_corr) {
+  device const float* reg_low_all = primal_regularizer_low_view(debug, dims, nv, dims[9]);
+  device const float* fric_low_all = primal_friction_low_view(debug, dims, nv, dims[9]);
+  bool use_cm = sparse_mass;
+  for (int k = 0; use_cm && k < nv; ++k) {
+    if (solver_dof_awake(dims, awake_tree, k)
+        && (!partitioned || dof_island[k] == island)
+        && !isfinite(vector[k] + vector_low[k])) use_cm = false;
+  }
+  int cm_hdr = use_cm ? (dims[24] + dims[9] * 10) : 0;
+  int cm_nc = use_cm ? dims[cm_hdr] : 0;
+  int cm_loff = use_cm ? dims[cm_hdr + 3] : 0;
+  device const int* cm_lay = use_cm ? (reinterpret_cast<device const int*>(debug) + cm_loff) : nullptr;
+  device const float* cm_mass = use_cm ? (debug + cm_loff + 2 * cm_nc + 1 + 3 * nv) : nullptr;
+  device const float* cm_low = (use_cm && (dims[7] & 512) != 0) ? (debug + dims[cm_hdr + 21]) : nullptr;
+  for (int dof = 0; dof < nv; ++dof) {
+    if (!solver_dof_awake(dims, awake_tree, dof)
+        || (partitioned && dof_island[dof] != island)) {
+      product[dof] = product_low[dof] = product_tail[dof] = 0.0f;
+      ell_val[dof] = ell_corr[dof] = 0.0f;
+      if (product_scale) product_scale[dof] = 0.0f;
+      continue;
+    }
+    FlexDD source_value = {0, 0, 0};
+    float absolute_scale = 0.0f;
+    int begin = 0, boff = 0, cnt = nv;
+    if (use_cm) {
+      int ci = cm_lay[2 * cm_nc + 1 + nv + dof];
+      int li = cm_lay[2 * cm_nc + 1 + 2 * nv + dof];
+      cnt = 0;
+      if (ci >= 0 && ci < cm_nc) {
+        begin = cm_lay[ci];
+        int w = cm_lay[ci + 1] - begin;
+        if (li >= 0 && li < w) { boff = cm_lay[cm_nc + 1 + nv + ci] + li * w; cnt = w; }
+      }
+    }
+    for (int t = 0; t < cnt; ++t) {
+      int other = use_cm ? cm_lay[cm_nc + 1 + begin + t] : t;
+      if (!solver_dof_awake(dims, awake_tree, other)
+          || (partitioned && dof_island[other] != island)) continue;
+      float mij = use_cm ? cm_mass[boff + t]
+                         : (sparse_mass ? solver_component_mass_entry(debug, dims, nv, dof, other) : mass[dof * nv + other]);
+      float mij_low = use_cm ? (cm_low ? cm_low[boff + t] : 0.0f)
+                             : solver_operator_mass_low(debug, dims, nv, dof, other, sparse_mass);
+      if (mij != 0.0f || mij_low != 0.0f || (!use_cm && !isfinite(vector[other] + vector_low[other])))
+        source_value = primal_source_transpose_force_add(source_value,
+            PrimalFloatPair{mij, mij_low}, FlexDD{vector[other], vector_low[other], 0});
+      if (product_scale)
+        absolute_scale += (abs(mij) + abs(mij_low))
+            * (abs(vector[other]) + abs(vector_low[other]));
+    }
+    product[dof] = source_value.hi;
+    product_low[dof] = source_value.lo;
+    product_tail[dof] = source_value.tail;
+    ell_val[dof] = ell_corr[dof] = 0.0f;
+    if (product_scale) product_scale[dof] = absolute_scale;
+  }
+  device const int* jh_hdr = ccj_header(J);
+  bool j_valid = ccj_header_valid(jh_hdr, jh_hdr[3], nv);
+  bool j_dense = j_valid && jh_hdr[2] == CCJ_DENSE;
+  bool j_csr = j_valid && jh_hdr[2] == CCJ_CSR;
+  bool j_has_lo = j_valid && ccj_has_lo_plane(jh_hdr);
+  int j_val_off = j_valid ? jh_hdr[8] : 0;
+  int j_nnz = j_valid ? jh_hdr[5] : 0;
+  int j_nv = j_valid ? jh_hdr[4] : nv;
+  device const int* j_rp = j_csr ? (reinterpret_cast<device const int*>(J) + jh_hdr[6]) : nullptr;
+  device const int* j_cols = j_csr ? (reinterpret_cast<device const int*>(J) + jh_hdr[7]) : nullptr;
+  bool vfull_finite = true;
+  for (int k = 0; k < nv; ++k) if (!isfinite(vector[k] + vector_low[k])) { vfull_finite = false; break; }
+  for (int row = 0; row < n; ++row) {
+    if (!enabled[row] || elliptic_member[row] || row_hessian[row] <= 0.0f)
+      continue;
+    FlexDD jd = {0, 0, 0};
+    bool row_csr_ok = false;
+    int rlo = 0, rhi = 0;
+    if (j_csr && row < jh_hdr[3] && vfull_finite) {
+      rlo = j_rp[row]; rhi = j_rp[row + 1];
+      row_csr_ok = rlo >= 0 && rhi >= rlo && rhi <= j_nnz;
+      for (int s = rlo; row_csr_ok && s < rhi; ++s)
+        if (j_cols[s] < 0 || j_cols[s] >= j_nv || (s > rlo && j_cols[s] <= j_cols[s - 1])) row_csr_ok = false;
+    }
+    bool row_dense_ok = !row_csr_ok && j_dense && row < jh_hdr[3];
+    int rb = row_dense_ok ? (j_val_off + row * j_nv) : 0;
+    int rb_lo = (row_dense_ok && j_has_lo) ? (j_val_off + j_nnz + row * j_nv) : -1;
+    int cnt = row_csr_ok ? (rhi - rlo) : nv;
+    float row_direction_scale = 0.0f;
+    for (int t = 0; t < cnt; ++t) {
+      int other = row_csr_ok ? j_cols[rlo + t] : t;
+      float jh = row_csr_ok ? J[j_val_off + rlo + t] : (row_dense_ok ? J[rb + t] : ccj_get(J, row, t, nv));
+      float jl = row_csr_ok ? (j_has_lo ? J[j_val_off + j_nnz + rlo + t] : 0.0f)
+                            : (row_dense_ok ? (rb_lo >= 0 ? J[rb_lo + t] : 0.0f) : ccj_get_lo(J, row, t, nv));
+      if (jh != 0.0f || jl != 0.0f || (!row_csr_ok && !isfinite(vector[other] + vector_low[other])))
+        jd = primal_source_transpose_force_add(jd,
+            PrimalFloatPair{jh, jl},
+            FlexDD{vector[other], vector_low[other], 0});
+      if (product_scale && solver_dof_awake(dims, awake_tree, other)
+          && (!partitioned || dof_island[other] == island))
+        row_direction_scale += abs(jh) * (abs(vector[other]) + abs(vector_low[other]));
+    }
+    PrimalFloatPair regularizer = primal_positive_entry_pair(R, reg_low_all, row, 1e-15f);
+    FlexDD inverse = flex_dd_source_div(FlexDD{1, 0, 0}, FlexDD{regularizer.hi, regularizer.lo, 0});
+    bool jd_nonfinite = !isfinite(jd.hi + jd.lo + jd.tail);
+    bool scat_csr = row_csr_ok && !jd_nonfinite;
+    bool scat_dense = !scat_csr && j_dense && row < jh_hdr[3];
+    int s_rb = scat_dense ? (j_val_off + row * j_nv) : 0;
+    int s_rb_lo = (scat_dense && j_has_lo) ? (j_val_off + j_nnz + row * j_nv) : -1;
+    int s_cnt = scat_csr ? (rhi - rlo) : nv;
+    for (int t = 0; t < s_cnt; ++t) {
+      int dof = scat_csr ? j_cols[rlo + t] : t;
+      if (!solver_dof_awake(dims, awake_tree, dof)
+          || (partitioned && dof_island[dof] != island)) continue;
+      float jh = scat_csr ? J[j_val_off + rlo + t] : (scat_dense ? J[s_rb + t] : ccj_get(J, row, t, nv));
+      float jl = scat_csr ? (j_has_lo ? J[j_val_off + j_nnz + rlo + t] : 0.0f)
+                          : (scat_dense ? (s_rb_lo >= 0 ? J[s_rb_lo + t] : 0.0f) : ccj_get_lo(J, row, t, nv));
+      if (jh != 0.0f || jl != 0.0f || jd_nonfinite) {
+        FlexDD coefficient = flex_dd_source_mul(inverse, FlexDD{jh, jl, 0});
+        FlexDD updated = flex_dd_source_fma(coefficient, jd,
+            FlexDD{product[dof], product_low[dof], product_tail[dof]});
+        product[dof] = updated.hi;
+        product_low[dof] = updated.lo;
+        product_tail[dof] = updated.tail;
+      }
+      if (product_scale && jh != 0.0f)
+        product_scale[dof] += abs(row_hessian[row]) * abs(jh) * row_direction_scale;
+    }
+  }
+  for (int block = 0; block < elliptic_count; ++block) {
+    int start = elliptic_start[block], dim = elliptic_dim[block];
+    if (start < 0 || dim < 2 || dim > 6 || start + dim > n
+        || !enabled[start]) continue;
+    thread float local_residual[6], local_residual_low[6];
+    thread float local_hessian[36], local_hessian_low[36];
+    thread float local_direction[6], local_direction_low[6];
+    thread float local_hv[6], local_hv_low[6];
+    thread float local_direction_scale[6];
+    for (int k = 0; k < dim; ++k) {
+      int r = start + k;
+      local_residual[k] = row_residual[r];
+      local_residual_low[k] = row_residual_low[r];
+      bool csr_ok = false;
+      int rlo = 0, rhi = 0;
+      if (j_csr && r < jh_hdr[3] && vfull_finite) {
+        rlo = j_rp[r]; rhi = j_rp[r + 1];
+        csr_ok = rlo >= 0 && rhi >= rlo && rhi <= j_nnz;
+        for (int s = rlo; csr_ok && s < rhi; ++s)
+          if (j_cols[s] < 0 || j_cols[s] >= j_nv || (s > rlo && j_cols[s] <= j_cols[s - 1])) csr_ok = false;
+      }
+      bool dense_ok = !csr_ok && j_dense && r < jh_hdr[3];
+      int rb = dense_ok ? (j_val_off + r * j_nv) : 0;
+      int rb_lo = (dense_ok && j_has_lo) ? (j_val_off + j_nnz + r * j_nv) : -1;
+      int cnt = csr_ok ? (rhi - rlo) : nv;
+      float dir_sum = 0.0f, dir_correction = 0.0f, dir_scale = 0.0f;
+      for (int t = 0; t < cnt; ++t) {
+        int j = csr_ok ? j_cols[rlo + t] : t;
+        float jh = csr_ok ? J[j_val_off + rlo + t] : (dense_ok ? J[rb + t] : ccj_get(J, r, t, nv));
+        float jl = csr_ok ? (j_has_lo ? J[j_val_off + j_nnz + rlo + t] : 0.0f)
+                          : (dense_ok ? (rb_lo >= 0 ? J[rb_lo + t] : 0.0f) : ccj_get_lo(J, r, t, nv));
+        if (jh != 0.0f || jl != 0.0f || (!csr_ok && !isfinite(vector[j] + vector_low[j]))) {
+          primal_compensated_product_add_eff(jh, jl, vector[j], dir_sum, dir_correction);
+          primal_compensated_product_add_eff(jh, jl, vector_low[j], dir_sum, dir_correction);
+        }
+        if (product_scale && solver_dof_awake(dims, awake_tree, j)
+            && (!partitioned || dof_island[j] == island))
+          dir_scale += abs(jh) * (abs(vector[j]) + abs(vector_low[j]));
+      }
+      PrimalFloatPair dir = primal_pair_renormalize(dir_sum, dir_correction);
+      local_direction[k] = dir.hi;
+      local_direction_low[k] = dir.lo;
+      local_direction_scale[k] = dir_scale;
+    }
+    primal_elliptic_hessian_pair(local_residual, local_residual_low,
+        R + start, elliptic_friction + block * 5, dim,
+        local_hessian, local_hessian_low,
+        reg_low_all ? reg_low_all + start : nullptr,
+        fric_low_all ? fric_low_all + block * 5 : nullptr);
+    for (int a = 0; a < dim; ++a) {
+      PrimalFloatPair hv_pair = {0.0f, 0.0f};
+      float hv_scale = 0.0f;
+      for (int b = 0; b < dim; ++b) {
+        PrimalFloatPair term = primal_pair_product(
+            {local_hessian[a * 6 + b], local_hessian_low[a * 6 + b]},
+            {local_direction[b], local_direction_low[b]});
+        hv_pair = primal_pair_add(hv_pair, term);
+        if (product_scale)
+          hv_scale += (abs(local_hessian[a * 6 + b]) + abs(local_hessian_low[a * 6 + b])) * local_direction_scale[b];
+      }
+      local_hv[a] = hv_pair.hi;
+      local_hv_low[a] = hv_pair.lo;
+      int r = start + a;
+      bool hva_finite = isfinite(local_hv[a] + local_hv_low[a]);
+      bool csr_ok = false;
+      int rlo = 0, rhi = 0;
+      if (j_csr && r < jh_hdr[3] && hva_finite) {
+        rlo = j_rp[r]; rhi = j_rp[r + 1];
+        csr_ok = rlo >= 0 && rhi >= rlo && rhi <= j_nnz;
+        for (int s = rlo; csr_ok && s < rhi; ++s)
+          if (j_cols[s] < 0 || j_cols[s] >= j_nv || (s > rlo && j_cols[s] <= j_cols[s - 1])) csr_ok = false;
+      }
+      bool dense_ok = !csr_ok && j_dense && r < jh_hdr[3];
+      int rb = dense_ok ? (j_val_off + r * j_nv) : 0;
+      int rb_lo = (dense_ok && j_has_lo) ? (j_val_off + j_nnz + r * j_nv) : -1;
+      int cnt = csr_ok ? (rhi - rlo) : nv;
+      for (int t = 0; t < cnt; ++t) {
+        int dof = csr_ok ? j_cols[rlo + t] : t;
+        if (!solver_dof_awake(dims, awake_tree, dof)
+            || (partitioned && dof_island[dof] != island)) continue;
+        float jh = csr_ok ? J[j_val_off + rlo + t] : (dense_ok ? J[rb + t] : ccj_get(J, r, t, nv));
+        float jl = csr_ok ? (j_has_lo ? J[j_val_off + j_nnz + rlo + t] : 0.0f)
+                          : (dense_ok ? (rb_lo >= 0 ? J[rb_lo + t] : 0.0f) : ccj_get_lo(J, r, t, nv));
+        if (jh != 0.0f || jl != 0.0f || !hva_finite) {
+          float value = ell_val[dof], correction = ell_corr[dof];
+          primal_compensated_product_add_eff(jh, jl, local_hv[a], value, correction);
+          primal_compensated_product_add_eff(jh, jl, local_hv_low[a], value, correction);
+          ell_val[dof] = value;
+          ell_corr[dof] = correction;
+        }
+        if (product_scale) product_scale[dof] += abs(jh) * hv_scale;
+      }
+    }
+  }
+  for (int dof = 0; dof < nv; ++dof) {
+    if (!solver_dof_awake(dims, awake_tree, dof)
+        || (partitioned && dof_island[dof] != island)) continue;
+    PrimalFloatPair result = primal_source_pair(flex_dd_source_add(
+        FlexDD{product[dof], product_low[dof], product_tail[dof]},
+        FlexDD{ell_val[dof], ell_corr[dof], 0}));
+    product[dof] = result.hi;
+    product_low[dof] = result.lo;
+  }
+}
 inline void primal_hessian_apply_elliptic(device const float* mass,
     bool sparse_mass, device const float* debug, constant int* dims,
     device const float* J, device const float* R, device const float* aref,
@@ -4127,6 +4556,8 @@ inline void primal_hessian_apply_elliptic(device const float* mass,
     device const int* awake_tree,
     device const int* dof_island, int island, bool partitioned,
     int nv, int n, device float* product_scale) {
+  device const float* reg_low_all = primal_regularizer_low_view(debug, dims, nv, dims[9]);
+  device const float* fric_low_all = primal_friction_low_view(debug, dims, nv, dims[9]);
   // Accumulate the complete operator result per DOF.  Keeping M, scalar-row
   // and elliptic contributions in separate rounded writes loses the low bits
   // needed by the strict original-space PCG residual near convergence.
@@ -4148,8 +4579,9 @@ inline void primal_hessian_apply_elliptic(device const float* mass,
           ? solver_component_mass_entry(debug, dims, nv, dof, other)
           : mass[dof * nv + other];
       float mij_low = solver_operator_mass_low(debug, dims, nv, dof, other, sparse_mass);
-      source_value=primal_source_transpose_force_add(source_value,
-          PrimalFloatPair{mij,mij_low},FlexDD{vector[other],vector_low[other],0});
+      if (mij != 0.0f || mij_low != 0.0f || !isfinite(vector[other] + vector_low[other]))
+        source_value=primal_source_transpose_force_add(source_value,
+            PrimalFloatPair{mij,mij_low},FlexDD{vector[other],vector_low[other],0});
       if (product_scale)
         absolute_scale += (abs(mij) + abs(mij_low))
             * (abs(vector[other]) + abs(vector_low[other]));
@@ -4157,16 +4589,19 @@ inline void primal_hessian_apply_elliptic(device const float* mass,
     for (int row = 0; row < n; ++row) {
       if (!enabled[row] || elliptic_member[row] || row_hessian[row] <= 0.0f)
         continue;
+      float jh = ccj_get(J, row, dof, nv), jl = ccj_get_lo(J, row, dof, nv);
       FlexDD jd={0,0,0};
       for(int other=0;other<nv;other++)
         jd=primal_source_transpose_force_add(jd,
             PrimalFloatPair{ccj_get(J,row,other,nv),ccj_get_lo(J,row,other,nv)},
             FlexDD{vector[other],vector_low[other],0});
-      PrimalFloatPair regularizer=primal_positive_entry_pair(R,
-          primal_regularizer_low_view(debug,dims,nv,dims[9]),row,1e-15f);
-      source_value=primal_hessian_scalar_source_add(source_value,regularizer,
-          PrimalFloatPair{ccj_get(J,row,dof,nv),ccj_get_lo(J,row,dof,nv)},jd);
-      if (product_scale) {
+      if (jh != 0.0f || jl != 0.0f || !isfinite(jd.hi + jd.lo + jd.tail)) {
+        PrimalFloatPair regularizer=primal_positive_entry_pair(R,
+            reg_low_all,row,1e-15f);
+        source_value=primal_hessian_scalar_source_add(source_value,regularizer,
+            PrimalFloatPair{jh,jl},jd);
+      }
+      if (product_scale && jh != 0.0f) {
         float row_direction_scale = 0.0f;
         for (int other = 0; other < nv; ++other) {
           if (!solver_dof_awake(dims, awake_tree, other)
@@ -4175,7 +4610,7 @@ inline void primal_hessian_apply_elliptic(device const float* mass,
               * (abs(vector[other]) + abs(vector_low[other]));
         }
         absolute_scale += abs(row_hessian[row])
-            * abs(ccj_get(J, row, dof, nv)) * row_direction_scale;
+            * abs(jh) * row_direction_scale;
       }
     }
     for (int block = 0; block < elliptic_count; ++block) {
@@ -4210,13 +4645,11 @@ inline void primal_hessian_apply_elliptic(device const float* mass,
           local_direction_scale[k] = dir_scale;
         }
       }
-      device const float* reg_low = primal_regularizer_low_view(debug,dims,nv,dims[9]);
-      device const float* fric_low = primal_friction_low_view(debug,dims,nv,dims[9]);
       primal_elliptic_hessian_pair(local_residual, local_residual_low,
           R + start, elliptic_friction + block * 5, dim,
           local_hessian, local_hessian_low,
-          reg_low ? reg_low + start : nullptr,
-          fric_low ? fric_low + block * 5 : nullptr);
+          reg_low_all ? reg_low_all + start : nullptr,
+          fric_low_all ? fric_low_all + block * 5 : nullptr);
       for (int a = 0; a < dim; ++a) {
         PrimalFloatPair hv_pair = {0.0f, 0.0f};
         for (int b = 0; b < dim; ++b) {
@@ -4518,11 +4951,12 @@ inline bool primal_hessian_solve_elliptic_legacy(device const float* mass,
       || !isfinite(component_residual_limit)) return false;
   const int max_iterations = max(1, 4 * active_dof_count);
   for (int iteration = 0; iteration < max_iterations; ++iteration) {
-    primal_hessian_apply_elliptic(mass, sparse_mass, debug, dims, J, R, aref,
+    primal_hessian_apply_elliptic_row_major(mass, sparse_mass, debug, dims, J, R, aref,
         row_hessian, enabled, elliptic_member, acc, row_residual,
         row_residual_low, elliptic_start, elliptic_dim, elliptic_friction,
         elliptic_count, direction, direction_low, product, product_low,
-        awake_tree, dof_island, island, partitioned, nv, n, nullptr);
+        awake_tree, dof_island, island, partitioned, nv, n, nullptr,
+        temp, inner_preconditioned, inner_direction);
     PrimalFloatPair denominator = primal_pair_dot_expansion(direction,
         direction_low, product, product_low, nv);
     if (!primal_pair_positive(denominator)
@@ -4554,11 +4988,12 @@ inline bool primal_hessian_solve_elliptic_legacy(device const float* mass,
     // disproves convergence.
     if (residual_norm_sq <= residual_tolerance_sq
         || iteration + 1 == max_iterations) {
-      primal_hessian_apply_elliptic(mass, sparse_mass, debug, dims, J, R,
+      primal_hessian_apply_elliptic_row_major(mass, sparse_mass, debug, dims, J, R,
           aref, row_hessian, enabled, elliptic_member, acc, row_residual,
           row_residual_low, elliptic_start, elliptic_dim, elliptic_friction,
           elliptic_count, solution, solution_low, product, product_low,
-          awake_tree, dof_island, island, partitioned, nv, n, inner_residual);
+          awake_tree, dof_island, island, partitioned, nv, n, inner_residual,
+          temp, inner_preconditioned, inner_direction);
       for (int dof = 0; dof < nv; ++dof) {
         if (!solver_dof_awake(dims, awake_tree, dof)
             || (partitioned && dof_island[dof] != island)) {
@@ -4894,11 +5329,12 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
       && isfinite(outer_scaled_limit) && isfinite(component_residual_limit);
   const int max_iterations = max(1, 4 * active_dof_count);
   for (int iteration = 0; iteration < max_iterations; ++iteration) {
-    primal_hessian_apply_elliptic(mass, sparse_mass, debug, dims, J, R, aref,
+    primal_hessian_apply_elliptic_row_major(mass, sparse_mass, debug, dims, J, R, aref,
         row_hessian, enabled, elliptic_member, acc, row_residual,
         row_residual_low, elliptic_start, elliptic_dim, elliptic_friction,
         elliptic_count, direction, direction_low, product, product_low,
-        awake_tree, dof_island, island, partitioned, nv, n, nullptr);
+        awake_tree, dof_island, island, partitioned, nv, n, nullptr,
+        temp, inner_preconditioned, inner_direction);
     PrimalFloatPair denominator = primal_pair_dot_expansion(direction,
         direction_low, product, product_low, nv);
     if (!primal_pair_positive(denominator)
@@ -4940,11 +5376,12 @@ inline bool primal_hessian_solve_elliptic_scaled(device const float* mass,
     // disproves convergence.
     if (residual_norm <= outer_scaled_limit
         || iteration + 1 == max_iterations) {
-      primal_hessian_apply_elliptic(mass, sparse_mass, debug, dims, J, R,
+      primal_hessian_apply_elliptic_row_major(mass, sparse_mass, debug, dims, J, R,
           aref, row_hessian, enabled, elliptic_member, acc, row_residual,
           row_residual_low, elliptic_start, elliptic_dim, elliptic_friction,
           elliptic_count, solution, solution_low, product, product_low,
-          awake_tree, dof_island, island, partitioned, nv, n, inner_residual);
+          awake_tree, dof_island, island, partitioned, nv, n, inner_residual,
+          temp, inner_preconditioned, inner_direction);
       for (int dof = 0; dof < nv; ++dof) {
         if (!solver_dof_awake(dims, awake_tree, dof)
             || (partitioned && dof_island[dof] != island)) {
@@ -5499,19 +5936,50 @@ inline PrimalFloatPair primal_initial_objective_pair(
     device const float* elliptic_friction, int elliptic_count,
     int nv, int nr, int n, int n_eq_rows) {
   PrimalFloatPair cost = {0, 0};
-  for (int i = 0; i < nv; ++i) {
-    PrimalFloatPair di = primal_pair_add({acc[i], acc_low[i]},
-        primal_pair_neg({q0[i], q0_low[i]}));
-    for (int j = 0; j < nv; ++j) {
-      PrimalFloatPair dj = primal_pair_add({acc[j], acc_low[j]},
-          primal_pair_neg({q0[j], q0_low[j]}));
-      float entry = sparse_mass
-          ? solver_component_mass_entry(debug, dims, nv, i, j)
-          : mass[i * nv + j];
-      PrimalFloatPair mij = {entry,
-          solver_operator_mass_low(debug, dims, nv, i, j, sparse_mass)};
-      cost = primal_pair_add(cost, primal_pair_multiply(
-          primal_pair_product(di, primal_pair_product(mij, dj)), 0.5f));
+  bool obj_finite = true;
+  for (int i = 0; i < nv; ++i)
+    if (!isfinite(acc[i] + acc_low[i] + q0[i] + q0_low[i])) { obj_finite = false; break; }
+  if (sparse_mass && obj_finite) {
+    int cm_hdr = dims[24] + dims[9] * 10;
+    int cm_nc = dims[cm_hdr], cm_loff = dims[cm_hdr + 3];
+    device const int* cm_lay = reinterpret_cast<device const int*>(debug) + cm_loff;
+    device const float* cm_mass = debug + cm_loff + 2 * cm_nc + 1 + 3 * nv;
+    device const float* cm_low = ((dims[7] & 512) != 0) ? (debug + dims[cm_hdr + 21]) : nullptr;
+    for (int i = 0; i < nv; ++i) {
+      PrimalFloatPair di = primal_pair_add({acc[i], acc_low[i]},
+          primal_pair_neg({q0[i], q0_low[i]}));
+      int ci = cm_lay[2 * cm_nc + 1 + nv + i];
+      int li = cm_lay[2 * cm_nc + 1 + 2 * nv + i];
+      if (ci >= 0 && ci < cm_nc) {
+        int begin = cm_lay[ci], w = cm_lay[ci + 1] - begin;
+        if (li >= 0 && li < w) {
+          int boff = cm_lay[cm_nc + 1 + nv + ci] + li * w;
+          for (int lj = 0; lj < w; ++lj) {
+            int j = cm_lay[cm_nc + 1 + begin + lj];
+            PrimalFloatPair dj = primal_pair_add({acc[j], acc_low[j]},
+                primal_pair_neg({q0[j], q0_low[j]}));
+            PrimalFloatPair mij = {cm_mass[boff + lj], cm_low ? cm_low[boff + lj] : 0.0f};
+            cost = primal_pair_add(cost, primal_pair_multiply(
+                primal_pair_product(di, primal_pair_product(mij, dj)), 0.5f));
+          }
+        }
+      }
+    }
+  } else {
+    for (int i = 0; i < nv; ++i) {
+      PrimalFloatPair di = primal_pair_add({acc[i], acc_low[i]},
+          primal_pair_neg({q0[i], q0_low[i]}));
+      for (int j = 0; j < nv; ++j) {
+        PrimalFloatPair dj = primal_pair_add({acc[j], acc_low[j]},
+            primal_pair_neg({q0[j], q0_low[j]}));
+        float entry = sparse_mass
+            ? solver_component_mass_entry(debug, dims, nv, i, j)
+            : mass[i * nv + j];
+        PrimalFloatPair mij = {entry,
+            solver_operator_mass_low(debug, dims, nv, i, j, sparse_mass)};
+        cost = primal_pair_add(cost, primal_pair_multiply(
+            primal_pair_product(di, primal_pair_product(mij, dj)), 0.5f));
+      }
     }
   }
   device const float* R_low = primal_regularizer_low_view(debug, dims, nv, nr);
@@ -6355,6 +6823,21 @@ __attribute__((noinline)) bool primal_hessian_mass_precondition_pair_elliptic(
   }
 
   for (int dof = 0; dof < nv; ++dof) solution_low[dof] = 0.0f;
+  bool sol_finite = true;
+  for (int k = 0; k < nv; ++k) {
+    if (solver_dof_awake(dims, awake_tree, k)
+        && (!partitioned || dof_island[k] == island)
+        && !isfinite(solution_hi[k])) {
+      sol_finite = false;
+      break;
+    }
+  }
+  int cm_hdr = sparse_mass ? (dims[24] + dims[9] * 10) : 0;
+  int cm_nc = sparse_mass ? dims[cm_hdr] : 0;
+  int cm_loff = sparse_mass ? dims[cm_hdr + 3] : 0;
+  device const int* cm_lay = sparse_mass ? (reinterpret_cast<device const int*>(debug) + cm_loff) : nullptr;
+  device const float* cm_mass = sparse_mass ? (debug + cm_loff + 2 * cm_nc + 1 + 3 * nv) : nullptr;
+  device const float* cm_low = (sparse_mass && (dims[7] & 512) != 0) ? (debug + dims[cm_hdr + 21]) : nullptr;
   for (int dof = 0; dof < nv; ++dof) {
     if (!solver_dof_awake(dims, awake_tree, dof)
         || (partitioned && dof_island[dof] != island)) {
@@ -6362,15 +6845,34 @@ __attribute__((noinline)) bool primal_hessian_mass_precondition_pair_elliptic(
       continue;
     }
     float sum = 0.0f, correction = 0.0f;
-    for (int other = 0; other < nv; ++other) {
-      if (!solver_dof_awake(dims, awake_tree, other)
-          || (partitioned && dof_island[other] != island)) continue;
-      float mij = sparse_mass
-          ? solver_component_mass_entry(debug, dims, nv, dof, other)
-          : mass[dof * nv + other];
-      float mij_low = solver_operator_mass_low(debug, dims, nv, dof, other, sparse_mass);
-      primal_compensated_product_add_eff(mij, mij_low, solution_hi[other], sum, correction);
-      primal_compensated_product_add_eff(mij, mij_low, solution_low[other], sum, correction);
+    if (sparse_mass && sol_finite) {
+      int ci = cm_lay[2 * cm_nc + 1 + nv + dof];
+      int li = cm_lay[2 * cm_nc + 1 + 2 * nv + dof];
+      if (ci >= 0 && ci < cm_nc) {
+        int begin = cm_lay[ci], w = cm_lay[ci + 1] - begin;
+        if (li >= 0 && li < w) {
+          int boff = cm_lay[cm_nc + 1 + nv + ci] + li * w;
+          for (int lj = 0; lj < w; ++lj) {
+            int other = cm_lay[cm_nc + 1 + begin + lj];
+            if (!solver_dof_awake(dims, awake_tree, other)
+                || (partitioned && dof_island[other] != island)) continue;
+            float mij = cm_mass[boff + lj];
+            float mij_low = cm_low ? cm_low[boff + lj] : 0.0f;
+            primal_compensated_product_add_eff(mij, mij_low, solution_hi[other], sum, correction);
+          }
+        }
+      }
+    } else {
+      for (int other = 0; other < nv; ++other) {
+        if (!solver_dof_awake(dims, awake_tree, other)
+            || (partitioned && dof_island[other] != island)) continue;
+        float mij = sparse_mass
+            ? solver_component_mass_entry(debug, dims, nv, dof, other)
+            : mass[dof * nv + other];
+        float mij_low = solver_operator_mass_low(debug, dims, nv, dof, other, sparse_mass);
+        primal_compensated_product_add_eff(mij, mij_low, solution_hi[other], sum, correction);
+        primal_compensated_product_add_eff(mij, mij_low, solution_low[other], sum, correction);
+      }
     }
     PrimalFloatPair product = primal_pair_renormalize(sum, correction);
     PrimalFloatPair residual = primal_pair_add(
@@ -6964,7 +7466,8 @@ inline int solve_primal_accel_scalar(device const float* mass,
       lo, hi, q0, q0_low, acc, acc_low, enabled, elliptic_member,
       elliptic_start, elliptic_dim, elliptic_friction, elliptic_count,
       force, row_force_low, gradient, gradient_low, row_hessian,
-      residual, row_residual_low, nv, nr, n, n_eq_rows,native_raw_rhs);
+      residual, row_residual_low, nv, nr, n, n_eq_rows, native_raw_rhs,
+      mass_scratch, generalized_force, rhs_dof);
   primal_mass_difference(mass, sparse_mass, debug, dims, acc, q0,
       solved, old_gradient, nv);
   for (int i = 0; i < nv; ++i)
@@ -7247,11 +7750,42 @@ inline int solve_primal_accel_scalar(device const float* mass,
     // Match MuJoCo 3.10's accepted-state update: retain Ma-M*q0 and J*qacc-
     // aref as independent accumulated quantities instead of rebuilding them
     // from rounded qacc on the next iteration.
+    device const int* j_upd_hdr = ccj_header(J);
+    bool j_upd_valid = ccj_header_valid(j_upd_hdr, j_upd_hdr[3], nv);
+    bool j_upd_dense = j_upd_valid && j_upd_hdr[2] == CCJ_DENSE;
+    bool j_upd_csr = j_upd_valid && j_upd_hdr[2] == CCJ_CSR;
+    bool j_upd_has_lo = j_upd_valid && ccj_has_lo_plane(j_upd_hdr);
+    int j_upd_val = j_upd_valid ? j_upd_hdr[8] : 0;
+    int j_upd_nnz = j_upd_valid ? j_upd_hdr[5] : 0;
+    int j_upd_nv = j_upd_valid ? j_upd_hdr[4] : nv;
+    device const int* j_upd_rp = j_upd_csr ? (reinterpret_cast<device const int*>(J) + j_upd_hdr[6]) : nullptr;
+    device const int* j_upd_cols = j_upd_csr ? (reinterpret_cast<device const int*>(J) + j_upd_hdr[7]) : nullptr;
+    bool dir_finite = true;
+    for (int k = 0; k < nv; ++k) if (!isfinite(direction[k] + direction_low[k])) { dir_finite = false; break; }
     for (int row = 0; row < n; ++row) {
+      if (!enabled[row]) continue;
       float row_direction = 0.0f, row_direction_correction = 0.0f;
-      for (int dof = 0; dof < nv; ++dof) {
-        primal_compensated_product_add_eff(ccj_get(J, row, dof, nv), ccj_get_lo(J, row, dof, nv), direction[dof], row_direction, row_direction_correction);
-        primal_compensated_product_add_eff(ccj_get(J, row, dof, nv), ccj_get_lo(J, row, dof, nv), direction_low[dof], row_direction, row_direction_correction);
+      bool csr_ok = false;
+      int rlo = 0, rhi = 0;
+      if (j_upd_csr && row < j_upd_hdr[3] && dir_finite) {
+        rlo = j_upd_rp[row]; rhi = j_upd_rp[row + 1];
+        csr_ok = rlo >= 0 && rhi >= rlo && rhi <= j_upd_nnz;
+        for (int s = rlo; csr_ok && s < rhi; ++s)
+          if (j_upd_cols[s] < 0 || j_upd_cols[s] >= j_upd_nv || (s > rlo && j_upd_cols[s] <= j_upd_cols[s - 1])) csr_ok = false;
+      }
+      bool dense_ok = !csr_ok && j_upd_dense && row < j_upd_hdr[3];
+      int rb = dense_ok ? (j_upd_val + row * j_upd_nv) : 0;
+      int rb_lo = (dense_ok && j_upd_has_lo) ? (j_upd_val + j_upd_nnz + row * j_upd_nv) : -1;
+      int cnt = csr_ok ? (rhi - rlo) : nv;
+      for (int t = 0; t < cnt; ++t) {
+        int dof = csr_ok ? j_upd_cols[rlo + t] : t;
+        float jh = csr_ok ? J[j_upd_val + rlo + t] : (dense_ok ? J[rb + t] : ccj_get(J, row, t, nv));
+        float jl = csr_ok ? (j_upd_has_lo ? J[j_upd_val + j_upd_nnz + rlo + t] : 0.0f)
+                          : (dense_ok ? (rb_lo >= 0 ? J[rb_lo + t] : 0.0f) : ccj_get_lo(J, row, t, nv));
+        if (jh != 0.0f || jl != 0.0f || !dir_finite) {
+          primal_compensated_product_add_eff(jh, jl, direction[dof], row_direction, row_direction_correction);
+          primal_compensated_product_add_eff(jh, jl, direction_low[dof], row_direction, row_direction_correction);
+        }
       }
       PrimalFloatPair updated = primal_pair_fma_pair(accepted_alpha,
           primal_pair_renormalize(row_direction, row_direction_correction),
@@ -7292,7 +7826,8 @@ inline int solve_primal_accel_scalar(device const float* mass,
         lo, hi, q0, q0_low, acc, acc_low, enabled, elliptic_member,
         elliptic_start, elliptic_dim, elliptic_friction, elliptic_count,
         candidate_force, row_force_low, gradient, gradient_low, row_hessian,
-        residual, row_residual_low, nv, nr, n, n_eq_rows,native_raw_rhs);
+        residual, row_residual_low, nv, nr, n, n_eq_rows, native_raw_rhs,
+        mass_scratch, generalized_force, rhs_dof);
     for (int i = 0; i < nv; ++i)
       if (partitioned && dof_island[i] != island)
         gradient[i] = gradient_low[i] = 0.0f;
@@ -8478,6 +9013,17 @@ static __attribute__((noinline)) float solver_projected_row_dot(device const flo
     device const float* z, device const float* zlow, int nv) {
   PrimalFloatPair sum = {0.0f, 0.0f};
   device const int* h = ccj_header(J);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_DENSE && row >= 0 && row < h[3]) {
+    int base = h[8] + row * h[4];
+    int base_lo = ccj_has_lo_plane(h) ? (h[8] + h[5] + row * h[4]) : -1;
+    for (int dof = 0; dof < nv; ++dof) {
+      float jh = J[base + dof];
+      float jl = base_lo >= 0 ? J[base_lo + dof] : 0.0f;
+      if (jh != 0.0f || jl != 0.0f || !isfinite(z[dof] + zlow[dof]))
+        sum = primal_pair_add(sum, primal_pair_product({jh, jl}, {z[dof], zlow[dof]}));
+    }
+    return sum.hi;
+  }
   if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && row >= 0 && row < h[3]) {
     device const int* rowptr = reinterpret_cast<device const int*>(J) + h[6];
     device const int* columns = reinterpret_cast<device const int*>(J) + h[7];
@@ -8503,6 +9049,13 @@ static __attribute__((noinline)) float solver_projected_row_dot(device const flo
 
 static __attribute__((noinline)) bool ccj_row_has_low(device const float* J, int row, int nv) {
   device const int* h = ccj_header(J);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_DENSE && row >= 0 && row < h[3]) {
+    if (!ccj_has_lo_plane(h)) return false;
+    int base_lo = h[8] + h[5] + row * h[4];
+    for (int k = 0; k < nv; ++k)
+      if (J[base_lo + k] != 0.0f) return true;
+    return false;
+  }
   if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && row >= 0 && row < h[3]) {
     if (!ccj_has_lo_plane(h)) return false;
     device const int* rowptr = reinterpret_cast<device const int*>(J) + h[6];
@@ -8527,6 +9080,17 @@ static __attribute__((noinline)) float solver_assemble_w_entry(
   if (has_low)
     return solver_projected_row_dot(J_world, a, z_b, z_low_b, nv);
   device const int* h = ccj_header(J_world);
+  if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_DENSE && a >= 0 && a < h[3]) {
+    int base = h[8] + a * h[4];
+    float v = 0.0f;
+    for (int k = 0; k < nv; ++k) {
+      float j_ak = J_world[base + k];
+      v += j_ak * z_b[k];
+      if (dims[20] == -2)
+        v += j_ak * mass[component_pair_index(batch, world, b, k, nr, nv, true)];
+    }
+    return v;
+  }
   if (ccj_header_valid(h, h[3], nv) && h[2] == CCJ_CSR && a >= 0 && a < h[3]) {
     device const int* rowptr = reinterpret_cast<device const int*>(J_world) + h[6];
     device const int* columns = reinterpret_cast<device const int*>(J_world) + h[7];
@@ -8736,7 +9300,8 @@ kernel void solve_coupled_constraints(
     enabled[i] = 0;
     elliptic_member[i] = 0;
   }
-  for (int i = 0; i < nr * nr; ++i) W[i] = 0.0f;
+  if (nr <= 512)
+    for (int i = 0; i < nr * nr; ++i) W[i] = 0.0f;
   // Warm start: seed multipliers from the retained solution unless the
   // WARMSTART disable bit (512) is set. Bad/foreign warm vectors are
   // rejected by the cost check after Delassus assembly below.
@@ -11127,7 +11692,8 @@ kernel void solve_coupled_constraints_block(
   device float* x = y + nv;
   device const float* q0 = out_acc + qb;
 
-  for (int i = 0; i < nr * nr; ++i) W[i] = 0.0f;
+  if (nr <= 512)
+    for (int i = 0; i < nr * nr; ++i) W[i] = 0.0f;
   if (dims[20] != -1)
     for (int i = 0; i < nr; ++i) rhs[i] = 0.0f;
 

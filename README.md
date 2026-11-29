@@ -104,7 +104,8 @@ delay lines (`interp` `0/1/2`), fourth-order `RK4` refinement, and the complete
 600-step tide-jellyfish comparison, loaded replay and 1× comparison GIF.
 Milestone 016 qualifies complete `POS`/`VEL`/`ACC` sensor stages, spatial/frame/subtree/IMU/wrench/contact/energy/clock/magnetometer/camera/tactile/cutoff evaluation, standalone `mj_sensorPos`/`mj_sensorVel`/`mj_sensorAcc` stage isolation, independent `mj_geomDistance` and `mj_ray`/`mj_multiRay` queries across primitives, convex meshes, heightfields and SDF octrees, and the complete 600-step pinball inspection table, loaded replay and 1× comparison GIF.
 Milestone 017 qualifies model-derived scalable capacities above historical ceilings (`nv > 64`, `npairs > 16`, `nslots > 24`, `nrows > 256`), component block-sparse mass and restarted-GMRES implicit operators, dense/CSR/`mjJAC_AUTO` packed constraint Jacobians across `PGS`/`CG`/`Newton`, candidate compaction and broadphase pruning, device-owned multi-tree sleep/wake scheduling (`sleep="init"`/`"allowed"`, 10-frame countdown, contact/force/equality wake, sensor refresh, and checkpoint replay), and the complete scalable marble factory and marble plinko comparisons and GIFs.
-Milestones 018–020 remain open.**
+Milestone 018 qualifies native deformable (`flex` / `flexcomp`) simulation across 1D/2D/3D direct, trilinear (`Q1`) and quadratic (`Q2`) elements and shells, edge/stretch/bending/corotational-FE elasticity and damping, `mjEQ_FLEX`/`mjEQ_FLEXVERT`/`mjEQ_FLEXSTRAIN` equalities, rigid/mesh/heightfield/SDF/self/cross-flex contact narrowphase with dynamic BVH `mj_collideTree` traversal and 53-bit `filterFlexContacts` selection across dense and CSR Jacobians, explicit and implicit integrators, bitwise checkpoint replay/reset, and the 300-step deformable cable cradle comparison and GIF.
+Milestones 019–020 remain open.**
 Inventory qualification does not establish native physics correctness. Earlier
 bounded capabilities and selected development fixtures remain usable and retain
 their passing checks. Further milestones are qualified individually, in order.
@@ -388,6 +389,12 @@ A cascade of marbles exercises contact capacity and candidate workspaces.
 The guide records the fixture and its numerical limits.
 
 ![Marble plinko: recorded simulation](metal/examples/assets/marble_plinko.gif)
+
+### [Deformable cable cradle](metal/examples/deformable_cable_cradle.md)
+
+A 6-element suspended flexible cable swings through a large-amplitude arc under gravity, exercising native `flexcomp` kinematics, bilateral `mjEQ_FLEX` edge equalities, and coupled MPS Delassus solves (`2.06e-7 m` max `qpos` error across 300 steps).
+
+![Deformable cable cradle: recorded simulation](metal/examples/assets/deformable_cable_cradle.gif)
 
 ### [Chaotic pendulum](metal/examples/README.md)
 

@@ -69,21 +69,71 @@ inline float flex_ccj_get(device const float* record, int row, int dof,
 
 // Assemble the canonical MuJoCo constraint rows for fixed flex contact slots.
 // One thread owns a slot, so each row span is written once and never compacted.
+struct FlexRowPair2 { float hi; float lo; };
+inline FlexRowPair2 frow2_two_sum(float a, float b) {
+  float s = a + b, v = s - a;
+  return FlexRowPair2{s, (a - (s - v)) + (b - v)};
+}
+inline FlexRowPair2 frow2_add(FlexRowPair2 a, FlexRowPair2 b) {
+  FlexRowPair2 s = frow2_two_sum(a.hi, b.hi);
+  return frow2_two_sum(s.hi, s.lo + (a.lo + b.lo));
+}
+inline FlexRowPair2 frow2_sub(FlexRowPair2 a, FlexRowPair2 b) {
+  return frow2_add(a, FlexRowPair2{-b.hi, -b.lo});
+}
+inline FlexRowPair2 frow2_mul(FlexRowPair2 a, FlexRowPair2 b) {
+  float p = a.hi * b.hi;
+  float err = fma(a.hi, b.hi, -p) + (a.hi * b.lo + a.lo * b.hi);
+  return frow2_two_sum(p, err);
+}
+inline FlexRowPair2 frow2_div(FlexRowPair2 a, FlexRowPair2 b) {
+  float q0 = a.hi / b.hi;
+  FlexRowPair2 qb = frow2_mul(FlexRowPair2{q0, 0.0f}, b);
+  FlexRowPair2 rem = frow2_sub(a, qb);
+  float q1 = (rem.hi + rem.lo) / b.hi;
+  return frow2_two_sum(q0, q1);
+}
+
 inline float flex_contact_impedance(float distance, float margin,
-                                   thread const float* imp) {
+                                   thread const float* imp,
+                                   thread const float* comp8 = nullptr,
+                                   thread FlexRowPair2* out_ratio = nullptr) {
   float d0=clamp(imp[0],1.0e-4f,0.9999f);
   float d1=clamp(imp[1],1.0e-4f,0.9999f);
+  FlexRowPair2 c0_p=comp8!=nullptr ? FlexRowPair2{comp8[0],comp8[1]} : FlexRowPair2{1.0f-d0,0.0f};
+  FlexRowPair2 c1_p=comp8!=nullptr ? FlexRowPair2{comp8[2],comp8[3]} : FlexRowPair2{1.0f-d1,0.0f};
+  FlexRowPair2 d0_p=comp8!=nullptr ? FlexRowPair2{comp8[4],comp8[5]} : FlexRowPair2{d0,0.0f};
+  FlexRowPair2 d1_p=comp8!=nullptr ? FlexRowPair2{comp8[6],comp8[7]} : FlexRowPair2{d1,0.0f};
   float width=max(imp[2],0.0f);
   float mid=clamp(imp[3],1.0e-4f,0.9999f);
   float power=max(imp[4],1.0f);
-  if (d0==d1 || width<=1.0e-15f) return 0.5f*(d0+d1);
+  if (d0==d1 || width<=1.0e-15f) {
+    if (out_ratio!=nullptr) {
+      FlexRowPair2 c_avg=frow2_mul(FlexRowPair2{0.5f,0.0f}, frow2_add(c0_p,c1_p));
+      FlexRowPair2 d_avg=frow2_mul(FlexRowPair2{0.5f,0.0f}, frow2_add(d0_p,d1_p));
+      *out_ratio=frow2_div(c_avg,d_avg);
+    }
+    return 0.5f*(d0+d1);
+  }
   float x=abs((distance-margin)/width);
-  if (x>=1.0f) return d1;
-  if (x<=0.0f) return d0;
+  if (x>=1.0f) {
+    if (out_ratio!=nullptr) *out_ratio=frow2_div(c1_p,d1_p);
+    return d1;
+  }
+  if (x<=0.0f) {
+    if (out_ratio!=nullptr) *out_ratio=frow2_div(c0_p,d0_p);
+    return d0;
+  }
   float y;
   if (power==1.0f) y=x;
   else if (x<=mid) y=pow(x,power)/pow(mid,power-1.0f);
   else y=1.0f-pow(1.0f-x,power)/pow(1.0f-mid,power-1.0f);
+  if (out_ratio!=nullptr) {
+    FlexRowPair2 yp=FlexRowPair2{y,0.0f};
+    FlexRowPair2 cp=frow2_add(c0_p, frow2_mul(yp, frow2_sub(c1_p, c0_p)));
+    FlexRowPair2 dp=frow2_add(d0_p, frow2_mul(yp, frow2_sub(d1_p, d0_p)));
+    *out_ratio=frow2_div(cp,dp);
+  }
   return clamp(d0+y*(d1-d0),1.0e-4f,0.9999f);
 }
 
@@ -134,6 +184,7 @@ kernel void flex_contact_assemble_rows(
     device float* row_friction [[buffer(27)]],
     device const float* relative_surface_velocity [[buffer(28)]],
     device float* row_surface_velocity [[buffer(29)]],
+    device const float* solimp_comp [[buffer(30)]],
     uint index [[thread_position_in_grid]]) {
   int batch=dims[0], nslot=dims[1], nv=dims[2], nrow=dims[3];
   bool packed_mode=dims[4]!=0;
@@ -159,9 +210,11 @@ kernel void flex_contact_assemble_rows(
   int span=row_span[slot], dim=condim[slot], cn=cone[slot];
   float dist=distance[bslot], incl=margin[slot];
   bool live=contact_active[bslot]!=0 && dist<incl;
-  float impvals[5];
+  float impvals[5], compvals[8];
   for (int k=0;k<5;k++) impvals[k]=solimp[5*slot+k];
-  float impedance=flex_contact_impedance(dist,incl,impvals);
+  for (int k=0;k<8;k++) compvals[k]=solimp_comp[8*slot+k];
+  FlexRowPair2 imp_ratio=FlexRowPair2{0.0f, 0.0f};
+  float impedance=flex_contact_impedance(dist,incl,impvals,compvals,&imp_ratio);
   float2 ref=float2(solref[2*slot],solref[2*slot+1]);
   float2 reff=float2(solreffriction[2*bslot],solreffriction[2*bslot+1]);
   float impedance_max=clamp(impvals[1],1.0e-4f,0.9999f);
@@ -169,10 +222,12 @@ kernel void flex_contact_assemble_rows(
   bool refsafe=params[2]>0.5f;
   float mu0=friction[5*slot];
   float mu_eff=mu0;
+  FlexRowPair2 Rnormal_pair=FlexRowPair2{0.0f, 0.0f};
   float Rnormal=0.0f;
   if (span>0) {
     float da0=max(diagA[env*nrow+first],1.0e-15f);
-    Rnormal=max(1.0e-15f,(1.0f-impedance)*da0/impedance);
+    Rnormal_pair=frow2_mul(imp_ratio, FlexRowPair2{da0, 0.0f});
+    Rnormal=max(1.0e-15f, Rnormal_pair.hi + Rnormal_pair.lo);
     if (dim>1) mu_eff=mu0/sqrt(impratio);
   }
   for (int local=0; local<span; ++local) {
@@ -219,13 +274,18 @@ kernel void flex_contact_assemble_rows(
             workspace_J[(env*nrow+row)*nv+k]=value;
         }
       }
-      rvalue=local==0 ? Rnormal
-          : max(1.0e-15f,(1.0f-impedance)*diagA[env*nrow+row]/impedance);
-      if (dim>1 && local==1) rvalue=Rnormal/impratio;
+      FlexRowPair2 rdiag=frow2_mul(imp_ratio, FlexRowPair2{diagA[env*nrow+row], 0.0f});
+      rvalue=local==0 ? Rnormal : max(1.0e-15f, rdiag.hi + rdiag.lo);
+      if (dim>1 && local==1) {
+        FlexRowPair2 rq=frow2_div(Rnormal_pair, FlexRowPair2{impratio, 0.0f});
+        rvalue=max(1.0e-15f, rq.hi + rq.lo);
+      }
       if (dim>2 && local>=2) {
         float mu_axis=friction[5*slot+local-1];
-        rvalue=max(1.0e-15f,(Rnormal/impratio)*mu0*mu0
-                    /(mu_axis*mu_axis));
+        FlexRowPair2 rq=frow2_div(Rnormal_pair, FlexRowPair2{impratio, 0.0f});
+        FlexRowPair2 m0=FlexRowPair2{mu0, 0.0f}, ma=FlexRowPair2{mu_axis, 0.0f};
+        FlexRowPair2 rv=frow2_div(frow2_mul(rq, frow2_mul(m0, m0)), frow2_mul(ma, ma));
+        rvalue=max(1.0e-15f, rv.hi + rv.lo);
       }
     } else {  // mjCONE_PYRAMIDAL
       int pair=local/2, sign=(local%2)==0 ? 1 : -1;
@@ -252,7 +312,12 @@ kernel void flex_contact_assemble_rows(
             workspace_J[(env*nrow+row)*nv+k]=value;
         }
       }
-      rvalue=max(1.0e-15f,2.0f*mu_eff*mu_eff*Rnormal);
+      FlexRowPair2 m0=FlexRowPair2{mu0, 0.0f};
+      FlexRowPair2 mu2_eff=dim>1
+          ? frow2_div(frow2_mul(m0, m0), FlexRowPair2{impratio, 0.0f})
+          : frow2_mul(m0, m0);
+      FlexRowPair2 rv=frow2_mul(FlexRowPair2{2.0f, 0.0f}, frow2_mul(mu2_eff, Rnormal_pair));
+      rvalue=max(1.0e-15f, rv.hi + rv.lo);
     }
     float velocity=0.0f, surface_velocity=0.0f;
     for (int k=0;k<nv;k++) {

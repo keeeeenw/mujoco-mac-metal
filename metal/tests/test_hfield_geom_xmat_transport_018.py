@@ -71,8 +71,8 @@ def _source_tmat(left, right):
 def test_hfield_consumer_requires_and_passes_all_retained_fk_pose_words():
   for name in ("geom_pos_low", "geom_pos_tail", "geom_xmat",
                "geom_xmat_low", "geom_xmat_tail"):
-    assert f'("{name}",' in _HOST
-    assert f'poses["{name}"]' in _HOST
+    assert f'("{name}",' in _HOST or f"('{name}'," in _HOST
+    assert f'poses["{name}"]' in _HOST or f"poses['{name}']" in _HOST
     assert f"device const float* {name} [[buffer(" in _SHADER
   for kernel_name in ("_common_ccd_hfield_mesh_kernel",
                       "_common_ccd_rigid_kernel"):
@@ -80,7 +80,7 @@ def test_hfield_consumer_requires_and_passes_all_retained_fk_pose_words():
     call = _HOST[call_start:call_start + 1100]
     for name in ("geom_pos_low", "geom_pos_tail", "geom_xmat",
                  "geom_xmat_low", "geom_xmat_tail"):
-      assert f'poses["{name}"]' in call
+      assert f'poses["{name}"]' in call or f"poses['{name}']" in call
   assert "common_ccd_load_geom_matrix(geom_xmat,geom_xmat_low,geom_xmat_tail" in _SHADER
   assert "object.mat[i]=rotation[i]" in _SHADER
   assert "common_ccd_matrix_transpose_vector(\n      Rh,flex_dd3_source_sub(pm,ph))" in _SHADER

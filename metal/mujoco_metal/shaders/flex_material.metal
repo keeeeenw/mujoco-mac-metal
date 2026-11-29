@@ -877,6 +877,124 @@ static inline float4 mat2quat_pinned(float3x3 F) {
   return q;
 }
 
+struct FM2 { float hi; float lo; };
+struct FM2_3 { FM2 x, y, z; };
+struct FM2_4 { FM2 w, x, y, z; };
+
+static inline FM2 fm2_two_sum(float a, float b) {
+  float s = a + b, v = s - a;
+  return FM2{s, (a - (s - v)) + (b - v)};
+}
+static inline FM2 fm2_add(FM2 a, FM2 b) {
+  FM2 s = fm2_two_sum(a.hi, b.hi);
+  return fm2_two_sum(s.hi, s.lo + (a.lo + b.lo));
+}
+static inline FM2 fm2_sub(FM2 a, FM2 b) {
+  return fm2_add(a, FM2{-b.hi, -b.lo});
+}
+static inline FM2 fm2_mul(FM2 a, FM2 b) {
+  float p = a.hi * b.hi;
+  float err = fma(a.hi, b.hi, -p) + (a.hi * b.lo + a.lo * b.hi);
+  return fm2_two_sum(p, err);
+}
+static inline FM2 fm2_div(FM2 a, FM2 b) {
+  float q0 = a.hi / b.hi;
+  FM2 rem = fm2_sub(a, fm2_mul(FM2{q0, 0.0f}, b));
+  float q1 = (rem.hi + rem.lo) / b.hi;
+  return fm2_two_sum(q0, q1);
+}
+static inline FM2 fm2_sqrt(FM2 a) {
+  if (a.hi <= 0.0f) return FM2{0.0f, 0.0f};
+  float s0 = sqrt(a.hi);
+  FM2 rem = fm2_sub(a, fm2_mul(FM2{s0, 0.0f}, FM2{s0, 0.0f}));
+  float s1 = (rem.hi + rem.lo) / (2.0f * s0);
+  return fm2_two_sum(s0, s1);
+}
+static inline FM2_3 fm2_sub3(FM2_3 a, FM2_3 b) {
+  return FM2_3{fm2_sub(a.x, b.x), fm2_sub(a.y, b.y), fm2_sub(a.z, b.z)};
+}
+static inline FM2_3 fm2_add3(FM2_3 a, FM2_3 b) {
+  return FM2_3{fm2_add(a.x, b.x), fm2_add(a.y, b.y), fm2_add(a.z, b.z)};
+}
+static inline FM2_3 fm2_cross(FM2_3 a, FM2_3 b) {
+  return FM2_3{
+      fm2_sub(fm2_mul(a.y, b.z), fm2_mul(a.z, b.y)),
+      fm2_sub(fm2_mul(a.z, b.x), fm2_mul(a.x, b.z)),
+      fm2_sub(fm2_mul(a.x, b.y), fm2_mul(a.y, b.x))};
+}
+static inline FM2 fm2_dot3(FM2_3 a, FM2_3 b) {
+  return fm2_add(fm2_add(fm2_mul(a.x, b.x), fm2_mul(a.y, b.y)), fm2_mul(a.z, b.z));
+}
+static inline FM2_3 fm2_quat_rotate(FM2_4 q, FM2_3 v) {
+  FM2_3 qv = FM2_3{q.x, q.y, q.z};
+  FM2_3 c1 = fm2_cross(qv, v);
+  FM2 two = FM2{2.0f, 0.0f};
+  FM2_3 t = FM2_3{fm2_mul(two, c1.x), fm2_mul(two, c1.y), fm2_mul(two, c1.z)};
+  FM2_3 wt = FM2_3{fm2_mul(q.w, t.x), fm2_mul(q.w, t.y), fm2_mul(q.w, t.z)};
+  return fm2_add3(v, fm2_add3(wt, fm2_cross(qv, t)));
+}
+static inline FM2_4 fm2_quat_product(FM2_4 a, FM2_4 b) {
+  FM2_3 av = FM2_3{a.x, a.y, a.z}, bv = FM2_3{b.x, b.y, b.z};
+  FM2 w = fm2_sub(fm2_mul(a.w, b.w), fm2_dot3(av, bv));
+  FM2_3 cr = fm2_cross(av, bv);
+  FM2_3 v = FM2_3{
+      fm2_add(fm2_add(fm2_mul(a.w, b.x), fm2_mul(b.w, a.x)), cr.x),
+      fm2_add(fm2_add(fm2_mul(a.w, b.y), fm2_mul(b.w, a.y)), cr.y),
+      fm2_add(fm2_add(fm2_mul(a.w, b.z), fm2_mul(b.w, a.z)), cr.z)};
+  return FM2_4{w, v.x, v.y, v.z};
+}
+static inline FM2_4 fm2_mat2quat(FM2_3 col0, FM2_3 col1, FM2_3 col2) {
+  FM2 one = FM2{1.0f, 0.0f}, two = FM2{2.0f, 0.0f}, zero = FM2{0.0f, 0.0f};
+  FM2_4 q = FM2_4{one, zero, zero, zero};
+  for (int it = 0; it < 50; ++it) {
+    FM2 xx = fm2_mul(q.x, q.x), yy = fm2_mul(q.y, q.y), zz = fm2_mul(q.z, q.z);
+    FM2 xy = fm2_mul(q.x, q.y), xz = fm2_mul(q.x, q.z), yz = fm2_mul(q.y, q.z);
+    FM2 wx = fm2_mul(q.w, q.x), wy = fm2_mul(q.w, q.y), wz = fm2_mul(q.w, q.z);
+    FM2_3 r0 = FM2_3{fm2_sub(one, fm2_mul(two, fm2_add(yy, zz))),
+                     fm2_mul(two, fm2_add(xy, wz)),
+                     fm2_mul(two, fm2_sub(xz, wy))};
+    FM2_3 r1 = FM2_3{fm2_mul(two, fm2_sub(xy, wz)),
+                     fm2_sub(one, fm2_mul(two, fm2_add(xx, zz))),
+                     fm2_mul(two, fm2_add(yz, wx))};
+    FM2_3 r2 = FM2_3{fm2_mul(two, fm2_add(xz, wy)),
+                     fm2_mul(two, fm2_sub(yz, wx)),
+                     fm2_sub(one, fm2_mul(two, fm2_add(xx, yy)))};
+    FM2_3 om = fm2_add3(fm2_add3(fm2_cross(r0, col0), fm2_cross(r1, col1)),
+                        fm2_cross(r2, col2));
+    FM2 dot_sum = fm2_add(fm2_add(fm2_dot3(r0, col0), fm2_dot3(r1, col1)),
+                          fm2_dot3(r2, col2));
+    float ds_val = dot_sum.hi + dot_sum.lo;
+    FM2 den = fm2_add(ds_val < 0.0f ? FM2{-dot_sum.hi, -dot_sum.lo} : dot_sum,
+                      FM2{1.0e-15f, 0.0f});
+    om = FM2_3{fm2_div(om.x, den), fm2_div(om.y, den), fm2_div(om.z, den)};
+    FM2 ang2 = fm2_dot3(om, om);
+    if (ang2.hi + ang2.lo < 1.0e-18f) break;
+    FM2 ang = fm2_sqrt(ang2);
+    float half_a = 0.5f * (ang.hi + ang.lo);
+    // Use exact half-angle series for small half_a, standard trig otherwise.
+    FM2 cw, sa_over_a;
+    if (half_a < 1.0e-3f) {
+      FM2 ha = FM2{0.5f * ang.hi, 0.5f * ang.lo};
+      FM2 ha2 = fm2_mul(ha, ha);
+      cw = fm2_sub(one, fm2_mul(FM2{0.5f, 0.0f}, ha2));
+      sa_over_a = fm2_mul(FM2{0.5f, 0.0f},
+                          fm2_sub(one, fm2_div(ha2, FM2{6.0f, 0.0f})));
+    } else {
+      cw = FM2{cos(half_a), 0.0f};
+      sa_over_a = fm2_div(FM2{sin(half_a), 0.0f}, ang);
+    }
+    FM2_4 dq = FM2_4{cw, fm2_mul(sa_over_a, om.x),
+                         fm2_mul(sa_over_a, om.y),
+                         fm2_mul(sa_over_a, om.z)};
+    q = fm2_quat_product(dq, q);
+    FM2 nrm = fm2_sqrt(fm2_add(fm2_mul(q.w, q.w),
+                       fm2_dot3(FM2_3{q.x, q.y, q.z}, FM2_3{q.x, q.y, q.z})));
+    q = FM2_4{fm2_div(q.w, nrm), fm2_div(q.x, nrm),
+              fm2_div(q.y, nrm), fm2_div(q.z, nrm)};
+  }
+  return q;
+}
+
 // Interpolated Q1/Q2 volume-material force from compiled flex_stiffness. One
 // thread owns one FE, computes its corotational frame and nodal forces, then
 // projects that element to all generalized coordinates without atomics.
@@ -893,6 +1011,8 @@ kernel void flex_interp_force(
     constant int* dims [[buffer(9)]],
     device float* elem_force [[buffer(10)]],
     device float* elem_node_force [[buffer(11)]],
+    device const float* node_xpos_low [[buffer(12)]],
+    device const float* node_rest_low [[buffer(13)]],
     uint tid [[thread_position_in_grid]]) {
   int batch=dims[0], nv=dims[1], nelem=dims[2], nnode=dims[3];
   bool spring=dims[4]!=0, damper=dims[5]!=0;
@@ -902,46 +1022,75 @@ kernel void flex_interp_force(
   int meta=5*e, npe=elem_meta[meta], ax0=elem_meta[meta+1];
   int ax1=elem_meta[meta+2], ax2=elem_meta[meta+3];
   int nd=3*npe;
-  float3 X[27], V[27], R0[27];
-  float Fraw[3][3]={{0}};
+  FM2_3 X[27], V[27], R0[27];
+  FM2 Fraw[3][3];
+  for (int d=0;d<3;++d) for (int k=0;k<3;++k) Fraw[d][k]=FM2{0.0f,0.0f};
+  int g0=elem_nodes[27*e];
+  FM2_3 X0=FM2_3{
+      FM2{node_xpos[(b*nnode+g0)*3+0], node_xpos_low[(b*nnode+g0)*3+0]},
+      FM2{node_xpos[(b*nnode+g0)*3+1], node_xpos_low[(b*nnode+g0)*3+1]},
+      FM2{node_xpos[(b*nnode+g0)*3+2], node_xpos_low[(b*nnode+g0)*3+2]}};
+  FM2_3 R0_base=FM2_3{
+      FM2{node_rest[g0*3+0], node_rest_low[g0*3+0]},
+      FM2{node_rest[g0*3+1], node_rest_low[g0*3+1]},
+      FM2{node_rest[g0*3+2], node_rest_low[g0*3+2]}};
   for (int n=0;n<npe;++n) {
     int gi=elem_nodes[27*e+n];
-    X[n]=float3(node_xpos[(b*nnode+gi)*3+0],node_xpos[(b*nnode+gi)*3+1],node_xpos[(b*nnode+gi)*3+2]);
-    V[n]=float3(node_xvel[(b*nnode+gi)*3+0],node_xvel[(b*nnode+gi)*3+1],node_xvel[(b*nnode+gi)*3+2]);
-    R0[n]=float3(node_rest[gi*3+0],node_rest[gi*3+1],node_rest[gi*3+2]);
+    FM2_3 Xi=FM2_3{
+        FM2{node_xpos[(b*nnode+gi)*3+0], node_xpos_low[(b*nnode+gi)*3+0]},
+        FM2{node_xpos[(b*nnode+gi)*3+1], node_xpos_low[(b*nnode+gi)*3+1]},
+        FM2{node_xpos[(b*nnode+gi)*3+2], node_xpos_low[(b*nnode+gi)*3+2]}};
+    X[n]=fm2_sub3(Xi, X0);
+    V[n]=FM2_3{
+        FM2{node_xvel[(b*nnode+gi)*3+0], 0.0f},
+        FM2{node_xvel[(b*nnode+gi)*3+1], 0.0f},
+        FM2{node_xvel[(b*nnode+gi)*3+2], 0.0f}};
+    FM2_3 Ri=FM2_3{
+        FM2{node_rest[gi*3+0], node_rest_low[gi*3+0]},
+        FM2{node_rest[gi*3+1], node_rest_low[gi*3+1]},
+        FM2{node_rest[gi*3+2], node_rest_low[gi*3+2]}};
+    R0[n]=fm2_sub3(Ri, R0_base);
+    FM2 Xn_arr[3]={X[n].x, X[n].y, X[n].z};
     for (int d=0;d<3;++d) for (int k=0;k<3;++k)
-      Fraw[d][k]+=X[n][d]*shape_grad[(e*27+n)*3+k];
+      Fraw[d][k]=fm2_add(Fraw[d][k], fm2_mul(Xn_arr[d], FM2{shape_grad[(e*27+n)*3+k], 0.0f}));
   }
-  float3x3 F;
+  FM2_3 col0, col1, col2;
   if (npe==8 || npe==27) {
-    F=float3x3(float3(Fraw[0][0],Fraw[1][0],Fraw[2][0]),
-               float3(Fraw[0][1],Fraw[1][1],Fraw[2][1]),
-               float3(Fraw[0][2],Fraw[1][2],Fraw[2][2]));
+    col0=FM2_3{Fraw[0][0],Fraw[1][0],Fraw[2][0]};
+    col1=FM2_3{Fraw[0][1],Fraw[1][1],Fraw[2][1]};
+    col2=FM2_3{Fraw[0][2],Fraw[1][2],Fraw[2][2]};
   } else {
-    float3 t0=float3(Fraw[0][0],Fraw[1][0],Fraw[2][0]);
-    float3 t1=float3(Fraw[0][1],Fraw[1][1],Fraw[2][1]);
-    float3 normal=cross(t0,t1);
-    float3 cols[3]; cols[ax0]=t0; cols[ax1]=t1; cols[ax2]=normal;
-    F=float3x3(cols[0],cols[1],cols[2]);
+    FM2_3 t0=FM2_3{Fraw[0][0],Fraw[1][0],Fraw[2][0]};
+    FM2_3 t1=FM2_3{Fraw[0][1],Fraw[1][1],Fraw[2][1]};
+    FM2_3 normal=fm2_cross(t0,t1);
+    FM2_3 cols[3]; cols[ax0]=t0; cols[ax1]=t1; cols[ax2]=normal;
+    col0=cols[0]; col1=cols[1]; col2=cols[2];
   }
-  float4 q=mat2quat_pinned(F);
-  float4 qc=float4(q.x,-q.yzw);
-  float3 disp[27], vel[27], fnode[27];
+  FM2_4 q=fm2_mat2quat(col0, col1, col2);
+  FM2_4 qc=FM2_4{q.w, FM2{-q.x.hi, -q.x.lo}, FM2{-q.y.hi, -q.y.lo}, FM2{-q.z.hi, -q.z.lo}};
+  FM2 disp[81], vel[81];
+  float3 fnode[27];
   for (int n=0;n<npe;++n) {
-    disp[n]=quat_rotate(qc,X[n])-R0[n];
-    vel[n]=quat_rotate(qc,V[n]);
+    FM2_3 d3=fm2_sub3(fm2_quat_rotate(qc,X[n]), R0[n]);
+    FM2_3 v3=fm2_quat_rotate(qc,V[n]);
+    disp[3*n+0]=d3.x; disp[3*n+1]=d3.y; disp[3*n+2]=d3.z;
+    vel[3*n+0]=v3.x;  vel[3*n+1]=v3.y;  vel[3*n+2]=v3.z;
   }
-  float localf[81]={0}, locald[81]={0};
+  FM2 localf[81], locald[81];
+  for (int r=0;r<nd;++r) { localf[r]=FM2{0.0f,0.0f}; locald[r]=FM2{0.0f,0.0f}; }
   for (int r=0;r<nd;++r) for (int c=0;c<nd;++c) {
-    float k=elem_K[(e*81+r)*81+c];
-    if (spring) localf[r]+=k*disp[c/3][c%3];
-    if (damper) locald[r]+=k*vel[c/3][c%3];
+    FM2 k=FM2{elem_K[(e*81+r)*81+c], 0.0f};
+    if (spring) localf[r]=fm2_add(localf[r], fm2_mul(k, disp[c]));
+    if (damper) locald[r]=fm2_add(locald[r], fm2_mul(k, vel[c]));
   }
-  float dmp=flex_damping[e];
+  FM2 dmp=FM2{flex_damping[e], 0.0f};
   for (int n=0;n<npe;++n) {
-    float3 local= float3(localf[3*n],localf[3*n+1],localf[3*n+2])
-                 +dmp*float3(locald[3*n],locald[3*n+1],locald[3*n+2]);
-    fnode[n]=quat_rotate(q,local);
+    FM2_3 loc=FM2_3{
+        fm2_add(localf[3*n+0], fm2_mul(dmp, locald[3*n+0])),
+        fm2_add(localf[3*n+1], fm2_mul(dmp, locald[3*n+1])),
+        fm2_add(localf[3*n+2], fm2_mul(dmp, locald[3*n+2]))};
+    FM2_3 fn=fm2_quat_rotate(q, loc);
+    fnode[n]=float3(fn.x.hi+fn.x.lo, fn.y.hi+fn.y.lo, fn.z.hi+fn.z.lo);
     int gi=elem_nodes[27*e+n];
     for (int d=0;d<3;++d) elem_node_force[(b*nelem+e)*81+3*n+d]=fnode[n][d];
   }

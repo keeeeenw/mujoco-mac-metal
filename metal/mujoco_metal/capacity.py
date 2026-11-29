@@ -373,15 +373,36 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
   nflexradius = 0
   flex_geom_hull_words = 0
   flex_geom_hull_info_words = 0
+  flex_bvh_elem_words = 0
+  flex_bvh_flex_meta_words = 0
+  flex_bvh_node_meta_words = 0
+  flex_bvh_group_meta_words = 0
+  flex_bvh_group_margin_words = 0
+  flex_bvh_pair_map_words = 0
+  flex_bvh_select_dims_words = 0
+  flex_bvh_aabb_words = 0
+  flex_bvh_stack_words = 0
   if int(getattr(model, "nflex", 0)) and int(getattr(model, "nflexvert", 0)):
     # Flex contact row metadata is a host-lowered immutable descriptor. It is
     # Torch-free and gives the exact solver-side appended friction/condim
     # arrays used by coupled_constraints.
-    from mujoco_metal.flex_contact import lower_flex_contacts
+    from mujoco_metal.flex_contact import (
+        _build_flex_bvh_select_tables, lower_flex_contacts)
     flex_contact_descriptor = lower_flex_contacts(model)
     nflexcontactslot = int(flex_contact_descriptor.slot_count)
     nflexcontactlinks = int(flex_contact_descriptor.link_capacity)
     nflexradius = int(model.nflex)
+    bvh_tables = _build_flex_bvh_select_tables(model, flex_contact_descriptor)
+    if bvh_tables["n_bvh_groups"]:
+      flex_bvh_elem_words = max(int(bvh_tables["flex_elem"].size), 1)
+      flex_bvh_flex_meta_words = int(bvh_tables["flex_meta"].size)
+      flex_bvh_node_meta_words = int(bvh_tables["bvh_node_meta"].size)
+      flex_bvh_group_meta_words = int(bvh_tables["bvh_group_meta"].size)
+      flex_bvh_group_margin_words = int(bvh_tables["bvh_group_margin"].size)
+      flex_bvh_pair_map_words = int(bvh_tables["pair_slot_map"].size)
+      flex_bvh_select_dims_words = 9 + b
+      flex_bvh_aabb_words = b * max(int(bvh_tables["total_bvh_nodes"]), 1) * 18
+      flex_bvh_stack_words = b * max(int(bvh_tables["max_bvh_stack"]), 1) * 2
     # The flex detector owns one immutable packed geometry payload. Its
     # octree low/tail source words are appended to that same backing, so
     # account the exact expanded allocation here rather than creating an
@@ -511,6 +532,7 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
        7 + b if nflexcontactslot else 0),
       ("flex_contact_rows.refresh_mask_dims",
        5 + b if nflexcontactslot else 0),
+      ("flex_contact_rows.solimp_comp", nflexcontactslot * 8),
       ("flex_contact.epa_float_workspace",
        b * max(nflexcontactslot, 1) * flex_ccd_float_stride
        if nflexradius else 0),
@@ -527,6 +549,15 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
       ("flex_contact.contact_pos_low_tail", b * nflexcontactslot * 12),
       ("flex_contact.filter_min_distance_words",
        b * nflexcontactslot * 3),
+      ("flex_contact.bvh_flex_elem", flex_bvh_elem_words),
+      ("flex_contact.bvh_flex_meta", flex_bvh_flex_meta_words),
+      ("flex_contact.bvh_node_meta", flex_bvh_node_meta_words),
+      ("flex_contact.bvh_group_meta", flex_bvh_group_meta_words),
+      ("flex_contact.bvh_group_margin", flex_bvh_group_margin_words),
+      ("flex_contact.bvh_pair_slot_map", flex_bvh_pair_map_words),
+      ("flex_contact.bvh_select_dims", flex_bvh_select_dims_words),
+      ("flex_contact.bvh_aabb_words", flex_bvh_aabb_words),
+      ("flex_contact.bvh_stack", flex_bvh_stack_words),
   ]
   from mujoco_metal.integration import integration_workspace_sizes
   integration_parts=integration_workspace_sizes(nq,nv,nj,nb,b)
@@ -671,6 +702,8 @@ def _runtime_buffer_sizes(model, batch, *, npairs=None, rhs_capacity=None,
          int(np.asarray(getattr(model, "flex_node", [])).shape[0]) * 3),
         ("flex.local_node_tail",
          int(np.asarray(getattr(model, "flex_node", [])).shape[0]) * 3),
+        ("flex.rest_node_low",
+         int(np.asarray(getattr(model, "flex_node0", [])).shape[0]) * 3),
         ("flex.interpolation_weight_low",
          int(getattr(model, "nflexvert", 0)) * 27
          + int(np.asarray(getattr(model, "flex_node", [])).shape[0]) * 26),
@@ -1772,12 +1805,22 @@ def model_component_capacity_limits(model, batch_size):
       memory_budget_bytes=(1 << 62))
   lowered = lower_coupled_constraints(
       model, limits=seed, mass_storage="block_sparse")
+  estimate = estimate_capacity(
+      model, batch_size, int(lowered.npairs), int(lowered.ncontacts_max),
+      int(lowered.nr), neq=int(model.neq), nr_joint=int(lowered.nr_joint),
+      mass_storage="block_sparse",
+      jacobian_kind=lowered.jacobian_kind)
+  row_matrix_bytes = 4 * int(batch_size) * int(lowered.nr) * int(lowered.nr)
+  memory_budget = max(
+      CapacityLimits().memory_budget_bytes,
+      16 * int(estimate.memory_bytes) + 16 * row_matrix_bytes)
   return CapacityLimits(
       max_nv=nv,
       max_pairs=max(int(lowered.npairs), 1),
       max_slots=max(int(lowered.ncontacts_max), 1),
       max_rows=max(int(lowered.nr), 1),
       max_batch=max(int(batch_size), 1),
+      memory_budget_bytes=memory_budget,
   )
 
 

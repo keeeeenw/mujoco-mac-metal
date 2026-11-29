@@ -32,6 +32,7 @@ _SDF_SHADER = _SHADER_DIR / "sdf_narrowphase.metal"
 _PLUGIN_SDF_SHADER = _SHADER_DIR / "plugin_sdf.metal"
 _COMMON_CCD_SHADER = _SHADER_DIR / "common_native_ccd_support.metal"
 _COMMON_FLEX_PAIR_SHADER = _SHADER_DIR / "flex_common_pair.metal"
+_FLEX_BVH_SELECT_SHADER = _SHADER_DIR / "flex_bvh_select.metal"
 
 _KIND_PLANE_VERTEX = 0
 _KIND_GEOM_ELEMENT = 2
@@ -495,7 +496,7 @@ def _float32_expansion(value):
   return high, middle, low
 
 
-def _contact_parameters(model, item1, item2):
+def _contact_parameters(model, item1, item2, *, as_float64=False):
   """Pinned mj_contactParam mixing for geom/flex feature pairs."""
   def get(item):
     kind, index = item
@@ -538,6 +539,8 @@ def _contact_parameters(model, item1, item2):
   # mj_assignFriction clamps each material component after pair mixing or
   # global override assignment.
   friction5 = np.maximum(friction5, 1e-5).astype(np.float32)
+  if as_float64:
+    return condim, np.asarray(ref, np.float64), np.asarray(imp, np.float64), friction5
   return condim, np.asarray(ref, np.float32), np.asarray(imp, np.float32), friction5
 
 
@@ -607,6 +610,194 @@ def _flex_bvh_element_order(model, flex_id, elements):
   if len(order) != len(set(order)):
     raise ValueError(f"flex {flex_id} BVH contains duplicate element leaves")
   return tuple(order)
+
+
+def _flex_bvh_pair_order(model, f1, e1n, f2, e2n, rest_data=None):
+  """Return compiled cross-flex BVH leaf pairs in ``mj_collideTree`` order."""
+  _flex_bvh_element_order(model, f1, e1n)
+  _flex_bvh_element_order(model, f2, e2n)
+  bvh1_adr = int(model.flex_bvhadr[f1])
+  bvh2_adr = int(model.flex_bvhadr[f2])
+  bvh1_num = int(model.flex_bvhnum[f1])
+  bvh2_num = int(model.flex_bvhnum[f2])
+  if bvh1_adr < 0 or bvh2_adr < 0:
+    return tuple((e1, e2) for e1 in range(e1n) for e2 in range(e2n))
+  if rest_data is None:
+    rest_data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, rest_data)
+    mujoco.mj_flex(model, rest_data)
+  nbvhstatic = int(model.nbvhstatic)
+
+  def _bvh_aabb(adr, num):
+    if adr < nbvhstatic:
+      return np.asarray(model.bvh_aabb[adr:adr + num], dtype=np.float64)
+    dyn = adr - nbvhstatic
+    return np.asarray(rest_data.bvh_aabb_dyn[dyn:dyn + num], dtype=np.float64)
+
+  bvh1 = _bvh_aabb(bvh1_adr, bvh1_num)
+  bvh2 = _bvh_aabb(bvh2_adr, bvh2_num)
+  children = np.asarray(model.bvh_child, dtype=np.int32).reshape(-1, 2)
+  node_ids = np.asarray(model.bvh_nodeid, dtype=np.int32)
+  stack = [(0, 0)]
+  pairs = []
+  while stack:
+    n1, n2 = stack.pop()
+    g1, g2 = bvh1_adr + n1, bvh2_adr + n2
+    leaf1 = int(children[g1, 0]) == -1 and int(children[g1, 1]) == -1
+    leaf2 = int(children[g2, 0]) == -1 and int(children[g2, 1]) == -1
+    if leaf1 and leaf2:
+      pairs.append((int(node_ids[g1]), int(node_ids[g2])))
+      continue
+    if not leaf1 and leaf2:
+      for i in range(2):
+        c = int(children[g1, i])
+        if c != -1:
+          stack.append((c, n2))
+    elif leaf1 and not leaf2:
+      for i in range(2):
+        c = int(children[g2, i])
+        if c != -1:
+          stack.append((n1, c))
+    else:
+      a1, a2 = bvh1[n1], bvh2[n2]
+      x1, y1, z1 = a1[3] - a1[0], a1[4] - a1[1], a1[5] - a1[2]
+      x2, y2, z2 = a2[3] - a2[0], a2[4] - a2[1], a2[5] - a2[2]
+      if x1 * y1 + y1 * z1 + z1 * x1 > x2 * y2 + y2 * z2 + z2 * x2:
+        for i in range(2):
+          c = int(children[g1, i])
+          if c != -1:
+            stack.append((c, n2))
+      else:
+        for i in range(2):
+          c = int(children[g2, i])
+          if c != -1:
+            stack.append((n1, c))
+  return tuple(pairs)
+
+
+def _build_flex_bvh_select_tables(model, descriptor):
+  """Build immutable metadata for dynamic cross-flex BVH selection."""
+  nslot = int(descriptor.slot_count)
+  empty = {
+      "n_bvh_groups": 0,
+      "n_used_flex": 0,
+      "initialize_all": 0,
+      "total_bvh_nodes": 0,
+      "max_bvh_stack": 0,
+      "flex_elem": np.zeros((0,), dtype=np.int32),
+      "flex_meta": np.zeros((0, 7), dtype=np.int32),
+      "bvh_node_meta": np.zeros((0, 3), dtype=np.int32),
+      "bvh_group_meta": np.zeros((0, 6), dtype=np.int32),
+      "bvh_group_margin": np.zeros((0, 3), dtype=np.float32),
+      "pair_slot_map": np.zeros((0, 2), dtype=np.int32),
+  }
+  if nslot == 0 or bool(int(model.opt.disableflags) & _DISABLE_MIDPHASE):
+    return empty
+  kinds = np.asarray(descriptor.kind, dtype=np.int32)
+  flex1 = np.asarray(descriptor.flex1, dtype=np.int32)
+  flex2 = np.asarray(descriptor.flex2, dtype=np.int32)
+  elem1 = np.asarray(descriptor.elem1, dtype=np.int32)
+  elem2 = np.asarray(descriptor.elem2, dtype=np.int32)
+  groups = np.asarray(descriptor.filter_group, dtype=np.int32)
+  filterable = np.asarray(descriptor.filterable, dtype=np.int32)
+
+  pair_groups = {}
+  for slot in range(nslot):
+    if int(kinds[slot]) != _KIND_ELEMENT_PAIR:
+      continue
+    f1, f2 = int(flex1[slot]), int(flex2[slot])
+    if not (0 <= f1 < f2 < int(model.nflex)):
+      continue
+    if int(model.flex_bvhadr[f1]) < 0 or int(model.flex_bvhadr[f2]) < 0:
+      continue
+    gid = int(groups[slot])
+    entry = pair_groups.setdefault(gid, {"f1": f1, "f2": f2, "pairs": {}})
+    entry["pairs"].setdefault((int(elem1[slot]), int(elem2[slot])), []).append(
+        slot)
+
+  if not pair_groups:
+    return empty
+
+  sorted_gids = sorted(pair_groups)
+  used_flexes = sorted(
+      {pair_groups[gid]["f1"] for gid in sorted_gids}
+      | {pair_groups[gid]["f2"] for gid in sorted_gids})
+  flex_to_uf = {f: idx for idx, f in enumerate(used_flexes)}
+
+  children = np.asarray(model.bvh_child, dtype=np.int32).reshape(-1, 2)
+  node_ids = np.asarray(model.bvh_nodeid, dtype=np.int32)
+  flex_meta = []
+  bvh_node_chunks = []
+  bvh_local_adr = 0
+  for f in used_flexes:
+    bvh_adr = int(model.flex_bvhadr[f])
+    bvh_num = int(model.flex_bvhnum[f])
+    flex_meta.append([
+        f,
+        int(model.flex_dim[f]),
+        int(model.flex_vertadr[f]),
+        int(model.flex_elemnum[f]),
+        int(model.flex_elemdataadr[f]),
+        bvh_local_adr,
+        bvh_num,
+    ])
+    node_chunk = np.empty((bvh_num, 3), dtype=np.int32)
+    node_chunk[:, 0:2] = children[bvh_adr:bvh_adr + bvh_num]
+    node_chunk[:, 2] = node_ids[bvh_adr:bvh_adr + bvh_num]
+    bvh_node_chunks.append(node_chunk)
+    bvh_local_adr += bvh_num
+
+  total_bvh_nodes = int(bvh_local_adr)
+  bvh_node_meta = np.concatenate(bvh_node_chunks, axis=0)
+
+  bvh_group_meta = []
+  bvh_group_margins = []
+  pair_map_chunks = []
+  pair_map_offset = 0
+  max_bvh_stack = 0
+  for gid in sorted_gids:
+    info = pair_groups[gid]
+    f1, f2 = info["f1"], info["f2"]
+    e1n = int(model.flex_elemnum[f1])
+    e2n = int(model.flex_elemnum[f2])
+    stack_cap = int(model.flex_bvhnum[f1]) + int(model.flex_bvhnum[f2])
+    max_bvh_stack = max(max_bvh_stack, stack_cap)
+    chunk = np.full((e1n * e2n, 2), -1, dtype=np.int32)
+    chunk[:, 1] = 0
+    for (e1, e2), slot_list in info["pairs"].items():
+      if slot_list != list(range(slot_list[0], slot_list[0] + len(slot_list))):
+        raise ValueError("cross-flex candidate ordinals must be contiguous")
+      idx = e1 * e2n + e2
+      chunk[idx, 0] = slot_list[0]
+      chunk[idx, 1] = len(slot_list)
+    pair_map_chunks.append(chunk)
+    bvh_group_meta.append([
+        gid, flex_to_uf[f1], flex_to_uf[f2], e2n, pair_map_offset, stack_cap,
+    ])
+    pair_map_offset += e1n * e2n
+    assigned = _assigned_margin(
+        model, float(model.flex_margin[f1] + model.flex_margin[f2]))
+    m_hi, m_mid, m_low = _float32_expansion([assigned])
+    bvh_group_margins.append(
+        [float(m_hi[0]), float(m_mid[0]), float(m_low[0])])
+
+  bvh_gid_set = set(sorted_gids)
+  initialize_all = int(
+      all(int(groups[s]) in bvh_gid_set and int(filterable[s]) != 0
+          for s in range(nslot)))
+  return {
+      "n_bvh_groups": len(sorted_gids),
+      "n_used_flex": len(used_flexes),
+      "initialize_all": initialize_all,
+      "total_bvh_nodes": total_bvh_nodes,
+      "max_bvh_stack": max_bvh_stack,
+      "flex_elem": np.asarray(model.flex_elem, dtype=np.int32).reshape(-1),
+      "flex_meta": np.asarray(flex_meta, dtype=np.int32),
+      "bvh_node_meta": bvh_node_meta,
+      "bvh_group_meta": np.asarray(bvh_group_meta, dtype=np.int32),
+      "bvh_group_margin": np.asarray(bvh_group_margins, dtype=np.float32),
+      "pair_slot_map": np.concatenate(pair_map_chunks, axis=0),
+  }
 
 
 def _shares_body(model, vertices1, vertices2):
@@ -1049,25 +1240,32 @@ def lower_flex_contacts(model):
       condim, solref, solimp, friction = _contact_parameters(
           model, ("flex", f1), ("flex", f2))
       span = _row_span(condim, cone)
-      for e1 in range(e1n):
+      use_midphase = (
+          not (int(model.opt.disableflags) & _DISABLE_MIDPHASE)
+          and int(model.flex_bvhadr[f1]) >= 0
+          and int(model.flex_bvhadr[f2]) >= 0)
+      if use_midphase:
+        pair_order = _flex_bvh_pair_order(model, f1, e1n, f2, e2n)
+      else:
+        pair_order = ((e1, e2) for e1 in range(e1n) for e2 in range(e2n))
+      for e1, e2 in pair_order:
         verts1 = elems1[e1]
-        for e2 in range(e2n):
-          verts2 = elems2[e2]
-          if _shares_body(model, verts1, verts2):
-            continue
-          nodes1 = np.full(4, -1, np.int32)
-          nodes2 = np.full(4, -1, np.int32)
-          nodes1[:n1], nodes2[:n2] = verts1, verts2
-          ncontact = (_CAPSULE_CAPSULE_MAX_CONTACTS
-                      if n1 == 2 and n2 == 2 else 1)
-          for ordinal in range(ncontact):
-            rows.append((_KIND_ELEMENT_PAIR, f1, e1, -1, f2, e2, -1, -1,
-                         nodes1, nodes2, condim, span, friction, solref, solimp,
-                         _assigned_margin(
-                             model, float(model.flex_margin[f1]
-                                          + model.flex_margin[f2])),
-                         float(model.flex_gap[f1] + model.flex_gap[f2]),
-                         -1, -1, ordinal))
+        verts2 = elems2[e2]
+        if _shares_body(model, verts1, verts2):
+          continue
+        nodes1 = np.full(4, -1, np.int32)
+        nodes2 = np.full(4, -1, np.int32)
+        nodes1[:n1], nodes2[:n2] = verts1, verts2
+        ncontact = (_CAPSULE_CAPSULE_MAX_CONTACTS
+                    if n1 == 2 and n2 == 2 else 1)
+        for ordinal in range(ncontact):
+          rows.append((_KIND_ELEMENT_PAIR, f1, e1, -1, f2, e2, -1, -1,
+                       nodes1, nodes2, condim, span, friction, solref, solimp,
+                       _assigned_margin(
+                           model, float(model.flex_margin[f1]
+                                        + model.flex_margin[f2])),
+                       float(model.flex_gap[f1] + model.flex_gap[f2]),
+                       -1, -1, ordinal))
 
   count = len(rows)
   int32_max = np.iinfo(np.int32).max
@@ -1431,6 +1629,7 @@ class FlexContactProgram:
         np.asarray(model.body_invweight0, dtype=np.float32).reshape(-1), torch.float32)
     self._diag_nflexnode = int(model.nflexnode)
     self._diag_current_flexvert_xpos = None
+    self._diag_last_run_flexvert_xpos = None
     self._zero_flexvert_xpos_low = torch.zeros(
         (self.batch_size, int(self.model.nflexvert), 3),
         dtype=torch.float32, device=self.device)
@@ -1441,7 +1640,7 @@ class FlexContactProgram:
     # separate high+low+tail per-world slab.
     vertex_words = self.batch_size * int(self.model.nflexvert) * 3
     geom_words = self.batch_size * int(self.model.ngeom) * 3
-    self._flexvert_xpos_low_tail = torch.empty(
+    self._flexvert_xpos_low_tail = torch.zeros(
         (2 * vertex_words + 2 * geom_words,),
         dtype=torch.float32, device=self.device)
     self._geom_pos_low_tail = self._flexvert_xpos_low_tail[
@@ -1463,6 +1662,44 @@ class FlexContactProgram:
     self._filter_dims = _flex_dims_with_world_mask(torch,
         [self.batch_size, d.slot_count, d.filter_group_count,
          _MAX_FLEX_CONTACTS], self.batch_size, self.device)
+    bvh_tables = _build_flex_bvh_select_tables(model, d)
+    self._has_bvh_select_groups = bool(bvh_tables["n_bvh_groups"] > 0)
+    self._bvh_select_initialize_all = bool(bvh_tables["initialize_all"])
+    if self._has_bvh_select_groups:
+      self._bvh_flex_elem = tensor_nonempty(bvh_tables["flex_elem"], torch.int32)
+      self._bvh_flex_meta = tensor(
+          bvh_tables["flex_meta"].reshape(-1), torch.int32)
+      self._bvh_node_meta = tensor(
+          bvh_tables["bvh_node_meta"].reshape(-1), torch.int32)
+      self._bvh_group_meta = tensor(
+          bvh_tables["bvh_group_meta"].reshape(-1), torch.int32)
+      self._bvh_group_margin = tensor(
+          bvh_tables["bvh_group_margin"].reshape(-1), torch.float32)
+      self._bvh_pair_slot_map = tensor(
+          bvh_tables["pair_slot_map"].reshape(-1), torch.int32)
+      self._bvh_select_dims = _flex_dims_with_world_mask(
+          torch,
+          [self.batch_size, d.slot_count, int(model.nflexvert),
+           bvh_tables["n_used_flex"], bvh_tables["n_bvh_groups"],
+           _MAX_FLEX_CONTACTS, bvh_tables["initialize_all"],
+           bvh_tables["total_bvh_nodes"], bvh_tables["max_bvh_stack"]],
+          self.batch_size, self.device)
+      self._bvh_aabb_words = torch.empty(
+          (self.batch_size, max(bvh_tables["total_bvh_nodes"], 1), 6, 3),
+          dtype=torch.float32, device=self.device)
+      self._bvh_stack = torch.empty(
+          (self.batch_size, max(bvh_tables["max_bvh_stack"], 1), 2),
+          dtype=torch.int32, device=self.device)
+    else:
+      self._bvh_flex_elem = None
+      self._bvh_flex_meta = None
+      self._bvh_node_meta = None
+      self._bvh_group_meta = None
+      self._bvh_group_margin = None
+      self._bvh_pair_slot_map = None
+      self._bvh_select_dims = None
+      self._bvh_aabb_words = None
+      self._bvh_stack = None
     self._diag_dims = _flex_dims_with_world_mask(torch,
         [self.batch_size, d.slot_count, d.row_capacity,
          int(model.nflexvert), self._diag_nflexnode, int(model.nflex),
@@ -1738,8 +1975,12 @@ class FlexContactProgram:
           + "\n" + _COMMON_CCD_SHADER.read_text()
           + "\n" + _COMMON_FLEX_PAIR_SHADER.read_text(), torch)
       _flex_pipeline_log("compile_shader returned", started)
+      self._bvh_select_shader = (
+          compile_metal_shader(_FLEX_BVH_SELECT_SHADER.read_text(), torch)
+          if self._has_bvh_select_groups else None)
     else:
       self._shader = None
+      self._bvh_select_shader = None
     # A GPU event closes the custom-kernel epoch before Torch/MPS consumers
     # and the next masked assembly reuse these borrowed workspaces. This is
     # an encoder dependency, not a host readback of contact or solver data.
@@ -1806,6 +2047,7 @@ class FlexContactProgram:
       raise ValueError("flex contact batch size differs from its lowering")
     self._pack_paired_flexvert_positions(
         flexvert_xpos, flexvert_xpos_low, flexvert_xpos_tail)
+    self._diag_last_run_flexvert_xpos = flexvert_xpos
     self._geom_pos_low_tail[0].copy_(geom_pos_low)
     self._geom_pos_low_tail[1].copy_(geom_pos_tail)
     if world_mask is not None:
@@ -1987,23 +2229,48 @@ class FlexContactProgram:
             self._epa_float_workspace.reshape(-1),
             self._epa_int_workspace.reshape(-1),
             self._radius1_midlow.reshape(-1),
-            self._geom_size_midlow.reshape(-1),
+            self._contact_pos_low_tail.reshape(-1),
             self._margin_gap_midlow.reshape(-1),
             self._ccd_tolerance_midlow.reshape(-1),
             threads=(b*nslot,), group_size=(128,))
-      self._shader.flex_contact_select(
-          raw_active.reshape(-1), dist.reshape(-1),
-          self._selection_pos.reshape(-1), pos.reshape(-1),
-          self._filter_group, self._filterable, self._filter_mode, self._elem1,
-          self._geom, self._sync_world_mask_dims(self._filter_dims, 4),
-          self._source_active.reshape(-1),
-          self._raw_active_mask.reshape(-1),
-          active.reshape(-1),
-          self._filter_permutation.reshape(-1),
-          self._filter_selected_position.reshape(-1),
-          self._filter_min_distance_words.reshape(-1),
-          self._contact_pos_low_tail.reshape(-1),
-          threads=(b,), group_size=(1,))
+        if nslot >= 512:
+          torch.mps.synchronize()
+      if not (self._has_bvh_select_groups and self._bvh_select_initialize_all):
+        self._shader.flex_contact_select(
+            raw_active.reshape(-1), dist.reshape(-1),
+            self._selection_pos.reshape(-1), pos.reshape(-1),
+            self._filter_group, self._filterable, self._filter_mode, self._elem1,
+            self._geom, self._sync_world_mask_dims(self._filter_dims, 4),
+            self._source_active.reshape(-1),
+            self._raw_active_mask.reshape(-1),
+            active.reshape(-1),
+            self._filter_permutation.reshape(-1),
+            self._filter_selected_position.reshape(-1),
+            self._filter_min_distance_words.reshape(-1),
+            self._contact_pos_low_tail.reshape(-1),
+            threads=(b,), group_size=(1,))
+      if self._has_bvh_select_groups:
+        self._bvh_select_shader.flex_bvh_select(
+            raw_active.reshape(-1), dist.reshape(-1),
+            pos.reshape(-1), self._contact_pos_low_tail.reshape(-1),
+            self._flexvert_xpos_pair.reshape(-1),
+            self._radius1, self._radius1_midlow.reshape(-1),
+            self._filter_group, self._bvh_flex_elem,
+            self._bvh_flex_meta, self._bvh_node_meta,
+            self._bvh_group_meta, self._bvh_group_margin,
+            self._bvh_pair_slot_map,
+            self._sync_world_mask_dims(self._bvh_select_dims, 9),
+            self._source_active.reshape(-1),
+            self._raw_active_mask.reshape(-1),
+            active.reshape(-1),
+            self._filter_permutation.reshape(-1),
+            self._filter_selected_position.reshape(-1),
+            self._filter_min_distance_words.reshape(-1),
+            self._bvh_aabb_words.reshape(-1),
+            self._bvh_stack.reshape(-1),
+            threads=(b,), group_size=(1,))
+      if self._has_native_flex_pair_candidates and nslot >= 512:
+        torch.mps.synchronize()
     else:
       raise RuntimeError("flex contact narrowphase requires native Metal execution")
     result = {"active": active,
@@ -2069,6 +2336,8 @@ class FlexContactProgram:
     if self._completion_event is not None:
       self._completion_event.record()
       self._completion_event.wait()
+      if self.descriptor.row_capacity >= 2048:
+        self._torch.mps.synchronize()
     return result
 
   def _pack_paired_flexvert_positions(self, high, low, tail):
@@ -2266,6 +2535,12 @@ class FlexContactProgram:
       self._validate_diag_input(
           "flexvert_xpos", flexvert_xpos,
           (self.batch_size, int(self.model.nflexvert), 3))
+      use_pos_low = 1 if pos is self._contact_pos else 0
+      use_vert_low = (
+          1 if (flexvert_xpos is self._diag_last_run_flexvert_xpos
+                and flexvert_xpos is not None) else 0)
+      self._diag_dims[5] = (
+          int(self.model.nflex) | (use_pos_low << 28) | (use_vert_low << 29))
       self._shader.flex_contact_diag_approx_dynamic(
           self._kind, self._flex1, self._elem1, self._vert1,
           self._flex2, self._elem2, self._vert2, self._geom,
@@ -2279,6 +2554,8 @@ class FlexContactProgram:
           self._diag_flex_nodebody, self._diag_body_invweight,
           self._sync_world_mask_dims(self._diag_dims, 7, world_mask),
           self._diag_approx.reshape(-1),
+          self._contact_pos_low_tail.reshape(-1),
+          self._flexvert_xpos_low_tail.reshape(-1),
           threads=(self.batch_size*self.descriptor.slot_count,), group_size=(128,))
     return self._diag_approx
 

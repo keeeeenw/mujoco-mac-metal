@@ -156,7 +156,7 @@ def test_fk_constant_arena_offsets_cover_each_packed_field():
   assert runtime["fk.pose_output_arena"] == output_words
   assert runtime["model.fk.static_int"] == packed_int.size
   assert runtime["model.fk.static_float"] == packed.size
-  assert runtime["fk.dims"] == 61
+  assert runtime["fk.dims"] == 65
   assert runtime["model.smooth.tendon_j_colind"] == max(
       np.asarray(source.ten_J_colind).size, 1)
   ntree = int(np.max(np.asarray(source.body_treeid), initial=-1)) + 1

@@ -939,6 +939,8 @@ class MetalFlex:
         self._node_local_low = _original013_create('_node_local_low', torch.as_tensor(np.array(node_low, dtype=np.float32, copy=True), dtype=torch.float32, device=self._device))
         self._node_local_tail = _original013_create('_node_local_tail', torch.as_tensor(np.array(node_tail, dtype=np.float32, copy=True), dtype=torch.float32, device=self._device))
         self._node0 = _original013_create('_node0', torch.tensor(np.array(d.node0, copy=True), dtype=torch.float32, device=self._device))
+        node0_low = np.asarray(model.flex_node0, dtype=np.float64).reshape(-1, 3) - np.asarray(d.node0, dtype=np.float32).astype(np.float64)
+        self._node0_low = _original013_create('_node0_low', torch.as_tensor(np.array(node0_low, dtype=np.float32, copy=True), dtype=torch.float32, device=self._device))
         self._nodebodyid = _original013_create('_nodebodyid', torch.tensor(np.array(d.nodebodyid, copy=True), dtype=torch.int64, device=self._device))
         self._nodebodyid32 = _original013_create('_nodebodyid32', torch.as_tensor(np.array(d.nodebodyid, dtype=np.int32, copy=True), dtype=torch.int32, device=self._device))
         self._node_centered = _original013_create('_node_centered', torch.tensor(node_centered, dtype=torch.bool, device=self._device))
@@ -2383,7 +2385,7 @@ class MetalFlex:
         dims[6:].fill_(1)
         if world_mask is not None:
             dims[6:].copy_(world_mask)
-        self._material_shader.flex_interp_force(self._node_xpos.reshape(-1), self._node_xvel.reshape(-1), self._node0, self._node_J.reshape(-1), self._interp_nodes.reshape(-1), self._interp_matrix.reshape(-1), self._interp_grad.reshape(-1), self._interp_meta.reshape(-1), self._interp_damping, dims, elem_force.reshape(-1), elem_node_force.reshape(-1), threads=(b * self._interp_count,), group_size=(32,))
+        self._material_shader.flex_interp_force(self._node_xpos.reshape(-1), self._node_xvel.reshape(-1), self._node0, self._node_J.reshape(-1), self._interp_nodes.reshape(-1), self._interp_matrix.reshape(-1), self._interp_grad.reshape(-1), self._interp_meta.reshape(-1), self._interp_damping, dims, elem_force.reshape(-1), elem_node_force.reshape(-1), self._node_xpos_low.reshape(-1), self._node0_low.reshape(-1), threads=(b * self._interp_count,), group_size=(32,))
         if nv:
             for fe, node_ids in enumerate(self._interp_nodes_host):
                 npe = self._interp_npe_host[fe]
@@ -2432,7 +2434,9 @@ class MetalFlex:
         for fe, node_ids in enumerate(self._interp_nodes_host):
             npe = self._interp_npe_host[fe]
             ids = torch.as_tensor(node_ids, dtype=torch.long, device=self._device)
-            x = self._node_xpos[:, ids, :]
+            x_hi = self._node_xpos[:, ids, :]
+            x_lo = self._node_xpos_low[:, ids, :]
+            x = (x_hi - x_hi[:, :1, :]) + (x_lo - x_lo[:, :1, :])
             v = self._node_xvel[:, ids, :]
             shape_grad = self._interp_grad[fe, :npe]
             axes = self._interp_axes_host[fe]
@@ -2451,7 +2455,9 @@ class MetalFlex:
             qcorot[:, 1:] *= -1
             x_corot = self._quat_rotate(qcorot, x)
             v_corot = self._quat_rotate(qcorot, v)
-            x0 = self._node0[ids].unsqueeze(0).expand_as(x)
+            x0_hi = self._node0[ids].unsqueeze(0).expand_as(x)
+            x0_lo = self._node0_low[ids].unsqueeze(0).expand_as(x)
+            x0 = (x0_hi - x0_hi[:, :1, :]) + (x0_lo - x0_lo[:, :1, :])
             disp = (x_corot - x0).reshape(self.batch_size, 3 * npe)
             vel = v_corot.reshape(self.batch_size, 3 * npe)
             K = self._interp_matrix[fe, :3 * npe, :3 * npe]

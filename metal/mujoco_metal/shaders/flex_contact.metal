@@ -4867,11 +4867,23 @@ kernel void flex_contact_select(
     if (compact_count==0) continue;
     int nselected=0;
     int best=0;
-    FlexDD bestdist=flex_dd_neg(
-        flex_dd(distance[perm_base+permutation[perm_base]]));
+    int b0=permutation[perm_base];
+    int bw0=(perm_base+b0)*3, st3=batch*nslot*3;
+    FlexDD d0_dd=(candidate_filter_mode[b0]==0 && candidate_geom[b0]<0)
+        ? FlexDD{distance[perm_base+b0],
+                 contact_pos_low_tail[2*st3+bw0],
+                 contact_pos_low_tail[3*st3+bw0]}
+        : flex_dd(distance[perm_base+permutation[perm_base]]);
+    FlexDD bestdist=flex_dd_neg(d0_dd);
     for (int i=1;i<compact_count;i++) {
-      FlexDD candidate_dist=flex_dd_neg(
-          flex_dd(distance[perm_base+permutation[perm_base+i]]));
+      int bi=permutation[perm_base+i];
+      int bwi=(perm_base+bi)*3;
+      FlexDD di_dd=(candidate_filter_mode[bi]==0 && candidate_geom[bi]<0)
+          ? FlexDD{distance[perm_base+bi],
+                   contact_pos_low_tail[2*st3+bwi],
+                   contact_pos_low_tail[3*st3+bwi]}
+          : flex_dd(distance[perm_base+bi]);
+      FlexDD candidate_dist=flex_dd_neg(di_dd);
       if (flex_dd_compare(candidate_dist,bestdist)>0) {
         bestdist=candidate_dist;
         best=i;
@@ -5025,6 +5037,39 @@ kernel void flex_contact_diag_approx(
   }
 }
 
+struct FlexPair2 { float hi; float lo; };
+inline FlexPair2 fp2_two_sum(float a, float b) {
+  float s = a + b, v = s - a;
+  return FlexPair2{s, (a - (s - v)) + (b - v)};
+}
+inline FlexPair2 fp2_add(FlexPair2 a, FlexPair2 b) {
+  FlexPair2 s = fp2_two_sum(a.hi, b.hi);
+  return fp2_two_sum(s.hi, s.lo + (a.lo + b.lo));
+}
+inline FlexPair2 fp2_sub(FlexPair2 a, FlexPair2 b) {
+  return fp2_add(a, FlexPair2{-b.hi, -b.lo});
+}
+inline FlexPair2 fp2_mul(FlexPair2 a, FlexPair2 b) {
+  float p = a.hi * b.hi;
+  float err = fma(a.hi, b.hi, -p) + (a.hi * b.lo + a.lo * b.hi);
+  return fp2_two_sum(p, err);
+}
+inline FlexPair2 fp2_div(FlexPair2 a, FlexPair2 b) {
+  float q0 = a.hi / b.hi;
+  FlexPair2 qb = fp2_mul(FlexPair2{q0, 0.0f}, b);
+  FlexPair2 rem = fp2_sub(a, qb);
+  float q1 = (rem.hi + rem.lo) / b.hi;
+  return fp2_two_sum(q0, q1);
+}
+inline FlexPair2 fp2_sqrt(FlexPair2 a) {
+  if (a.hi <= 0.0f) return FlexPair2{0.0f, 0.0f};
+  float s0 = sqrt(a.hi);
+  FlexPair2 s2 = fp2_mul(FlexPair2{s0, 0.0f}, FlexPair2{s0, 0.0f});
+  FlexPair2 rem = fp2_sub(a, s2);
+  float s1 = (rem.hi + rem.lo) / (2.0f * s0);
+  return fp2_two_sum(s0, s1);
+}
+
 inline float flex_diag_phi(float x, int basis, int order) {
   if (order==1) return basis==0 ? 1.0f-x : x;
   if (basis==0) return 2.0f*x*x-3.0f*x+1.0f;
@@ -5032,14 +5077,26 @@ inline float flex_diag_phi(float x, int basis, int order) {
   return 2.0f*x*x-x;
 }
 
-inline float flex_diag_basis_node(
+inline FlexPair2 flex_diag_phi2(FlexPair2 x, int basis, int order) {
+  if (order==1) return basis==0 ? fp2_sub(FlexPair2{1.0f, 0.0f}, x) : x;
+  FlexPair2 xx = fp2_mul(x, x);
+  if (basis==0) {
+    FlexPair2 t1 = fp2_mul(FlexPair2{2.0f, 0.0f}, xx);
+    FlexPair2 t2 = fp2_mul(FlexPair2{3.0f, 0.0f}, x);
+    return fp2_add(fp2_sub(t1, t2), FlexPair2{1.0f, 0.0f});
+  }
+  if (basis==1) return fp2_mul(FlexPair2{4.0f, 0.0f}, fp2_sub(x, xx));
+  return fp2_sub(fp2_mul(FlexPair2{2.0f, 0.0f}, xx), x);
+}
+
+inline FlexPair2 flex_diag_basis_node(
     int node, int flex, int shell, int nx, int ny, int nz,
     int nodeadr, device const int* node_body,
     device const float* body_invweight, int component) {
   int i=node/(ny*nz), rem=node%(ny*nz), j=rem/nz, k=rem%nz;
   if (!shell || i==0 || i==nx-1 || j==0 || j==ny-1 || k==0 || k==nz-1) {
     int body=node_body[nodeadr+node];
-    return body_invweight[2*body+component];
+    return FlexPair2{body_invweight[2*body+component], 0.0f};
   }
   float s=float(i)/float(nx-1), t=float(j)/float(ny-1), u=float(k)/float(nz-1);
   thread int3 index[26];
@@ -5070,16 +5127,17 @@ inline float flex_diag_basis_node(
   index[23]=int3(nx-1,0,nz-1); factor[23]=s*(1-t)*u;
   index[24]=int3(nx-1,ny-1,0); factor[24]=s*t*(1-u);
   index[25]=int3(nx-1,ny-1,nz-1); factor[25]=s*t*u;
-  float result=0.0f;
+  FlexPair2 result=FlexPair2{0.0f, 0.0f};
   for (int q=0;q<26;q++) {
     int boundary=index[q].x*ny*nz+index[q].y*nz+index[q].z;
     int body=node_body[nodeadr+boundary];
-    result+=factor[q]*body_invweight[2*body+component];
+    result=fp2_add(result, fp2_mul(FlexPair2{factor[q], 0.0f},
+                                   FlexPair2{body_invweight[2*body+component], 0.0f}));
   }
   return result;
 }
 
-inline float flex_diag_side_weight(
+static __attribute__((noinline)) FlexPair2 flex_diag_side_weight(
     int flex, int elem, int vert, int opposite_vert, int env, int slot,
     int nvert, int nnode, int nflex, int dim,
     device const int* candidate_nodes, device const float* contact_pos,
@@ -5088,72 +5146,99 @@ inline float flex_diag_side_weight(
     device const int* flex_vertadr, device const int* flex_nodeadr,
     device const int* flex_cellnum, device const int* flex_dim,
     device const int* flex_nodebody, device const float* body_invweight,
-    int component) {
-  if (flex<0 || flex>=nflex) return 0.0f;
+    int component, bool use_pos_low, bool use_vert_low,
+    device const float* contact_pos_low,
+    device const float* flexvert_xpos_low) {
+  if (flex<0 || flex>=nflex) return FlexPair2{0.0f, 0.0f};
   int base=slot*4, count=0;
   thread int vert_id[4];
-  thread float vweight[4];
+  thread FlexPair2 vweight[4];
   if (vert>=0) {
-    vert_id[0]=vert; vweight[0]=1.0f; count=1;
+    vert_id[0]=vert; vweight[0]=FlexPair2{1.0f, 0.0f}; count=1;
   } else if (elem>=0) {
     int fdim=flex_dim[flex], nper=fdim+1;
     for (int j=0;j<nper;j++) {
       int id=candidate_nodes[base+j];
       if (id<0 || id>=nvert
           || id-flex_vertadr[flex]==opposite_vert) continue;
-      float3 p=float3(contact_pos[(env*dim+slot)*3],
-                      contact_pos[(env*dim+slot)*3+1],
-                      contact_pos[(env*dim+slot)*3+2]);
-      float3 x=float3(flexvert_xpos[(env*nvert+id)*3],
-                      flexvert_xpos[(env*nvert+id)*3+1],
-                      flexvert_xpos[(env*nvert+id)*3+2]);
+      int pbase=(env*dim+slot)*3, xbase=(env*nvert+id)*3;
+      FlexPair2 dx=fp2_sub(
+          FlexPair2{flexvert_xpos[xbase+0], use_vert_low ? flexvert_xpos_low[xbase+0] : 0.0f},
+          FlexPair2{contact_pos[pbase+0], use_pos_low ? contact_pos_low[pbase+0] : 0.0f});
+      FlexPair2 dy=fp2_sub(
+          FlexPair2{flexvert_xpos[xbase+1], use_vert_low ? flexvert_xpos_low[xbase+1] : 0.0f},
+          FlexPair2{contact_pos[pbase+1], use_pos_low ? contact_pos_low[pbase+1] : 0.0f});
+      FlexPair2 dz=fp2_sub(
+          FlexPair2{flexvert_xpos[xbase+2], use_vert_low ? flexvert_xpos_low[xbase+2] : 0.0f},
+          FlexPair2{contact_pos[pbase+2], use_pos_low ? contact_pos_low[pbase+2] : 0.0f});
+      FlexPair2 d2=fp2_add(fp2_add(fp2_mul(dx,dx), fp2_mul(dy,dy)), fp2_mul(dz,dz));
+      FlexPair2 dist=fp2_sqrt(d2);
       vert_id[count]=id;
-      vweight[count]=1.0f/max(length(x-p),1.0e-15f);
+      vweight[count]=(dist.hi + dist.lo) <= 1.0e-15f
+          ? FlexPair2{1.0e15f, 0.0f}
+          : fp2_div(FlexPair2{1.0f, 0.0f}, dist);
       count++;
     }
   }
-  if (count==0) return 0.0f;
-  float total=0.0f;
-  for (int j=0;j<count;j++) total+=vweight[j];
-  float coord_abs=0.0f;
-  float3 coord=float3(0.0f);
+  if (count==0) return FlexPair2{0.0f, 0.0f};
+  FlexPair2 total=FlexPair2{0.0f, 0.0f};
+  for (int j=0;j<count;j++) total=fp2_add(total, vweight[j]);
+  FlexPair2 coord_abs=FlexPair2{0.0f, 0.0f};
+  FlexPair2 coord_x=FlexPair2{0.0f, 0.0f};
+  FlexPair2 coord_y=FlexPair2{0.0f, 0.0f};
+  FlexPair2 coord_z=FlexPair2{0.0f, 0.0f};
   for (int j=0;j<count;j++) {
-    vweight[j]/=total;
-    float w=abs(vweight[j]);
-    coord+=w*float3(flex_vert0[3*vert_id[j]],
-                    flex_vert0[3*vert_id[j]+1],flex_vert0[3*vert_id[j]+2]);
-    coord_abs+=w;
+    vweight[j]=fp2_div(vweight[j], total);
+    FlexPair2 w=(vweight[j].hi < 0.0f) ? FlexPair2{-vweight[j].hi, -vweight[j].lo} : vweight[j];
+    coord_x=fp2_add(coord_x, fp2_mul(w, FlexPair2{flex_vert0[3*vert_id[j]], 0.0f}));
+    coord_y=fp2_add(coord_y, fp2_mul(w, FlexPair2{flex_vert0[3*vert_id[j]+1], 0.0f}));
+    coord_z=fp2_add(coord_z, fp2_mul(w, FlexPair2{flex_vert0[3*vert_id[j]+2], 0.0f}));
+    coord_abs=fp2_add(coord_abs, w);
   }
-  if (coord_abs>0.0f) coord/=coord_abs;
+  if ((coord_abs.hi + coord_abs.lo)>0.0f) {
+    coord_x=fp2_div(coord_x, coord_abs);
+    coord_y=fp2_div(coord_y, coord_abs);
+    coord_z=fp2_div(coord_z, coord_abs);
+  }
   int interp=flex_interp[flex], order=abs(interp);
   if (order==0) {
-    float result=0.0f;
+    FlexPair2 result=FlexPair2{0.0f, 0.0f};
     for (int j=0;j<count;j++) {
       int body=flex_vertbody[vert_id[j]];
-      result+=vweight[j]*body_invweight[2*body+component];
+      result=fp2_add(result, fp2_mul(vweight[j], FlexPair2{body_invweight[2*body+component], 0.0f}));
     }
     return result;
   }
-  if (order>2) return 0.0f;
+  if (order>2) return FlexPair2{0.0f, 0.0f};
   int cx=flex_cellnum[3*flex], cy=flex_cellnum[3*flex+1],
       cz=flex_cellnum[3*flex+2];
-  int cellx=max(0,min(cx-1,int(floor(coord.x*cx))));
-  int celly=max(0,min(cy-1,int(floor(coord.y*cy))));
-  int cellz=max(0,min(cz-1,int(floor(coord.z*cz))));
-  float3 local=clamp(coord*float3(cx,cy,cz)-float3(cellx,celly,cellz),
-                     float3(0.0f),float3(1.0f));
+  FlexPair2 scx=fp2_mul(coord_x, FlexPair2{float(cx), 0.0f});
+  FlexPair2 scy=fp2_mul(coord_y, FlexPair2{float(cy), 0.0f});
+  FlexPair2 scz=fp2_mul(coord_z, FlexPair2{float(cz), 0.0f});
+  int cellx=max(0,min(cx-1,int(floor(scx.hi + scx.lo))));
+  int celly=max(0,min(cy-1,int(floor(scy.hi + scy.lo))));
+  int cellz=max(0,min(cz-1,int(floor(scz.hi + scz.lo))));
+  FlexPair2 lx=fp2_sub(scx, FlexPair2{float(cellx), 0.0f});
+  FlexPair2 ly=fp2_sub(scy, FlexPair2{float(celly), 0.0f});
+  FlexPair2 lz=fp2_sub(scz, FlexPair2{float(cellz), 0.0f});
+  if ((lx.hi + lx.lo) <= 0.0f) lx = FlexPair2{0.0f, 0.0f};
+  else if ((lx.hi + lx.lo) >= 1.0f) lx = FlexPair2{1.0f, 0.0f};
+  if ((ly.hi + ly.lo) <= 0.0f) ly = FlexPair2{0.0f, 0.0f};
+  else if ((ly.hi + ly.lo) >= 1.0f) ly = FlexPair2{1.0f, 0.0f};
+  if ((lz.hi + lz.lo) <= 0.0f) lz = FlexPair2{0.0f, 0.0f};
+  else if ((lz.hi + lz.lo) >= 1.0f) lz = FlexPair2{1.0f, 0.0f};
   int nx=cx*order+1, ny=cy*order+1, nz=cz*order+1;
   int nodeadr=flex_nodeadr[flex];
-  float result=0.0f;
+  FlexPair2 result=FlexPair2{0.0f, 0.0f};
   for (int i=0;i<=order;i++) for (int j=0;j<=order;j++)
     for (int k=0;k<=order;k++) {
       int gi=cellx*order+i, gj=celly*order+j, gk=cellz*order+k;
-      float w=flex_diag_phi(local.x,i,order)*flex_diag_phi(local.y,j,order)
-             *flex_diag_phi(local.z,k,order);
-      if (w<1.0e-5f) continue;
+      FlexPair2 w=fp2_mul(fp2_mul(flex_diag_phi2(lx,i,order), flex_diag_phi2(ly,j,order)),
+                          flex_diag_phi2(lz,k,order));
+      if ((w.hi + w.lo)<1.0e-5f) continue;
       int node=gi*ny*nz+gj*nz+gk;
-      result+=w*flex_diag_basis_node(node,flex,interp<0,nx,ny,nz,nodeadr,
-                                     flex_nodebody,body_invweight,component);
+      result=fp2_add(result, fp2_mul(w, flex_diag_basis_node(
+          node,flex,interp<0,nx,ny,nz,nodeadr,flex_nodebody,body_invweight,component)));
     }
   return result;
 }
@@ -5181,54 +5266,66 @@ kernel void flex_contact_diag_approx_dynamic(
     device const int* flex_nodebody [[buffer(25)]],
     device const float* body_invweight [[buffer(26)]],
     constant int* dims [[buffer(27)]], device float* diagA [[buffer(28)]],
+    device const float* contact_pos_low [[buffer(29)]],
+    device const float* flexvert_xpos_low [[buffer(30)]],
     uint index [[thread_position_in_grid]]) {
   int batch=dims[0], nslot=dims[1], nrow=dims[2], nvert=dims[3],
-      nnode=dims[4], nflex=dims[5], ngeom=dims[6];
+      nnode=dims[4], nflex=(dims[5] & 0x0fffffff), ngeom=dims[6];
+  bool use_pos_low=(dims[5] & (1 << 28)) != 0;
+  bool use_vert_low=(dims[5] & (1 << 29)) != 0;
   if (index>=uint(batch*nslot) || nslot==0) return;
   int env=int(index)/nslot, slot=int(index)%nslot;
   if (dims[7+env] == 0) return;
-  float tran=0.0f, rot=0.0f;
+  FlexPair2 tran=FlexPair2{0.0f, 0.0f}, rot=FlexPair2{0.0f, 0.0f};
   int g=geom[slot];
   if (g>=0 && g<ngeom) {
     int body=geom_body[g];
-    tran+=body_invweight[2*body]; rot+=body_invweight[2*body+1];
+    tran=fp2_add(tran, FlexPair2{body_invweight[2*body], 0.0f});
+    rot=fp2_add(rot, FlexPair2{body_invweight[2*body+1], 0.0f});
   }
   int f=flex1[slot], other=flex2[slot];
   int opposite1=(other>=0 && vert2[slot]>=0)
       ? vert2[slot]-flex_vertadr[other] : -1;
   int opposite2=(f>=0 && vert1[slot]>=0)
       ? vert1[slot]-flex_vertadr[f] : -1;
-  tran+=flex_diag_side_weight(f,elem1[slot],vert1[slot],opposite1,
+  tran=fp2_add(tran, flex_diag_side_weight(f,elem1[slot],vert1[slot],opposite1,
       env,slot,nvert,nnode,nflex, nslot, nodes1,contact_pos,flexvert_xpos,
       flex_vert0,flex_vertbody,flex_interp,flex_vertadr,flex_nodeadr,
-      flex_cellnum,flex_dim,flex_nodebody,body_invweight,0);
-  rot+=flex_diag_side_weight(f,elem1[slot],vert1[slot],opposite1,
+      flex_cellnum,flex_dim,flex_nodebody,body_invweight,0,
+      use_pos_low,use_vert_low,contact_pos_low,flexvert_xpos_low));
+  rot=fp2_add(rot, flex_diag_side_weight(f,elem1[slot],vert1[slot],opposite1,
       env,slot,nvert,nnode,nflex,nslot,nodes1,contact_pos,flexvert_xpos,
       flex_vert0,flex_vertbody,flex_interp,flex_vertadr,flex_nodeadr,
-      flex_cellnum,flex_dim,flex_nodebody,body_invweight,1);
-  tran+=flex_diag_side_weight(other,elem2[slot],vert2[slot],opposite2,
+      flex_cellnum,flex_dim,flex_nodebody,body_invweight,1,
+      use_pos_low,use_vert_low,contact_pos_low,flexvert_xpos_low));
+  tran=fp2_add(tran, flex_diag_side_weight(other,elem2[slot],vert2[slot],opposite2,
       env,slot,nvert,nnode,nflex,nslot,nodes2,contact_pos,flexvert_xpos,
       flex_vert0,flex_vertbody,flex_interp,flex_vertadr,flex_nodeadr,
-      flex_cellnum,flex_dim,flex_nodebody,body_invweight,0);
-  rot+=flex_diag_side_weight(other,elem2[slot],vert2[slot],opposite2,
+      flex_cellnum,flex_dim,flex_nodebody,body_invweight,0,
+      use_pos_low,use_vert_low,contact_pos_low,flexvert_xpos_low));
+  rot=fp2_add(rot, flex_diag_side_weight(other,elem2[slot],vert2[slot],opposite2,
       env,slot,nvert,nnode,nflex,nslot,nodes2,contact_pos,flexvert_xpos,
       flex_vert0,flex_vertbody,flex_interp,flex_vertadr,flex_nodeadr,
-      flex_cellnum,flex_dim,flex_nodebody,body_invweight,1);
+      flex_cellnum,flex_dim,flex_nodebody,body_invweight,1,
+      use_pos_low,use_vert_low,contact_pos_low,flexvert_xpos_low));
   int first=row_start[slot], span=row_span[slot], dim=condim[slot];
   int rowbase=env*nrow;
+  float tran_f=tran.hi + tran.lo, rot_f=rot.hi + rot.lo;
   if (cone[slot]==1) {
     for (int local=0;local<span;local++) {
       int row=first+local;
-      if (row>=0 && row<nrow) diagA[rowbase+row]=(local<3 ? tran : rot);
+      if (row>=0 && row<nrow) diagA[rowbase+row]=(local<3 ? tran_f : rot_f);
     }
   } else if (dim==1) {
-    if (first>=0 && first<nrow) diagA[rowbase+first]=tran;
+    if (first>=0 && first<nrow) diagA[rowbase+first]=tran_f;
   } else {
     for (int local=0;local<span;local++) {
       int row=first+local, pair=local/2;
       if (row<0 || row>=nrow) continue;
-      float mu=friction[5*slot+pair];
-      diagA[rowbase+row]=tran+mu*mu*(pair<2 ? tran : rot);
+      FlexPair2 mu=FlexPair2{friction[5*slot+pair], 0.0f};
+      FlexPair2 mu2=fp2_mul(mu, mu);
+      FlexPair2 val=fp2_add(tran, fp2_mul(mu2, pair<2 ? tran : rot));
+      diagA[rowbase+row]=val.hi + val.lo;
     }
   }
 }

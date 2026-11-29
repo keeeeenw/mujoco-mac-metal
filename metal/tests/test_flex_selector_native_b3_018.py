@@ -133,7 +133,7 @@ def _stage_inputs(metadata=None):
   low = (source_pos - high.astype(np.float64)).astype(np.float32)
   tail = (source_pos - high.astype(np.float64)
           - low.astype(np.float64)).astype(np.float32)
-  pos_low_tail = np.stack((low, tail), axis=1)
+  pos_low_tail = np.stack((low, tail, low, tail), axis=0)
   return (batch, nslot, active, distance, high, pos_low_tail, group,
           filterable, mode, element, geom)
 
@@ -147,7 +147,7 @@ def _expected_filtered(active, distance, pos, pos_low_tail, group, filterable,
       slots = np.flatnonzero((active[env] != 0) & (filterable != 0)
                              & (group == group_id))
       expected_slots = _pinned_filter_slots(
-          slots, distance[env], pos[env], pos_low_tail[env], maxkeep=maxkeep)
+          slots, distance[env], pos[env], pos_low_tail[:, env], maxkeep=maxkeep)
       expected[env, expected_slots] = True
   return expected
 

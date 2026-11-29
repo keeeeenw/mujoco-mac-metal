@@ -25,9 +25,10 @@ static inline void mfe_add_term(thread uint* a, uint bits) {
   uint mantissa=bits&0x7fffffu;
   if(exponent!=0u) mantissa|=0x800000u;
   int shift=exponent==0u?0:int(exponent)-1;
-  int limb=shift/32, offset=shift%32;
+  int limb=shift>>5, offset=shift&31;
   ulong carry=ulong(mantissa)<<offset;
-  for(int i=limb;i<9 && carry!=0ul;i++) {
+  for(int i=0;i<9;i++) {
+    if(i<limb || carry==0ul) continue;
     ulong sum=ulong(a[i])+(carry&0xfffffffful);
     a[i]=uint(sum);
     carry=(carry>>32)+(sum>>32);
@@ -38,11 +39,19 @@ static inline bool mfe_sum(thread const float* words, int count,
                            thread uint* magnitude, thread uint& sign) {
   if(count<0 || count>32) return false;
   uint positive[9]={0},negative[9]={0};
+  bool any_nz=false;
   for(int i=0;i<count;i++) {
     uint bits=as_type<uint>(words[i]);
     if((bits&0x7f800000u)==0x7f800000u) return false;
+    if((bits&0x7fffffffu)==0u) continue;
+    any_nz=true;
     if((bits&0x80000000u)!=0u) mfe_add_term(negative,bits);
     else mfe_add_term(positive,bits);
+  }
+  if(!any_nz) {
+    for(int i=0;i<9;i++) magnitude[i]=0u;
+    sign=0u;
+    return true;
   }
   int cmp=0;
   for(int i=8;i>=0;i--) {
@@ -63,30 +72,32 @@ static inline int mfe_top(thread const uint* a) {
   for(int i=8;i>=0;i--) if(a[i]!=0u) return 32*i+31-int(clz(a[i]));
   return -1;
 }
-static inline uint mfe_bit(thread const uint* a,int bit) {
-  return bit<0 || bit>=288?0u:(a[bit/32]>>(bit%32))&1u;
-}
-static inline bool mfe_any_below(thread const uint* a,int bit) {
-  for(int i=0;i<9;i++) {
-    int n=clamp(bit-32*i,0,32);
-    uint mask=n==32?0xffffffffu:(n==0?0u:((1u<<n)-1u));
-    if((a[i]&mask)!=0u)return true;
-  }
-  return false;
-}
 // Round magnitude in place to a grid of2^cut least-subnormal units.
 static inline void mfe_round(thread uint* a,int cut) {
   if(cut<=0)return;
-  bool up=mfe_bit(a,cut-1)!=0u &&
-      (mfe_any_below(a,cut-1) || mfe_bit(a,cut)!=0u);
+  int c_limb=cut>>5, c_off=cut&31;
+  int hm_limb=(cut-1)>>5, hm_off=(cut-1)&31;
+  uint hm_word=0u, c_word=0u;
+  bool below_limb_nz=false;
   for(int i=0;i<9;i++) {
-    int n=clamp(cut-32*i,0,32);
-    uint mask=n==32?0xffffffffu:(n==0?0u:((1u<<n)-1u));
-    a[i]&=~mask;
+    if(i<hm_limb && a[i]!=0u) below_limb_nz=true;
+    if(i==hm_limb) hm_word=a[i];
+    if(i==c_limb) c_word=a[i];
   }
-  if(up) {
-    ulong carry=1ul<<(cut%32);
-    for(int i=cut/32;i<9 && carry!=0ul;i++) {
+  uint half_bit=(hm_limb<9)?((hm_word>>hm_off)&1u):0u;
+  uint below_mask=hm_off==0?0u:((1u<<hm_off)-1u);
+  bool sticky=below_limb_nz || (hm_limb<9 && (hm_word&below_mask)!=0u);
+  uint even_bit=(c_limb<9)?((c_word>>c_off)&1u):0u;
+  bool up=half_bit!=0u && (sticky || even_bit!=0u);
+  uint c_clear=c_off==0?0u:((1u<<c_off)-1u);
+  for(int i=0;i<9;i++) {
+    if(i<c_limb) a[i]=0u;
+    else if(i==c_limb) a[i]&=~c_clear;
+  }
+  if(up && c_limb<9) {
+    ulong carry=1ul<<c_off;
+    for(int i=0;i<9;i++) {
+      if(i<c_limb || carry==0ul) continue;
       ulong sum=ulong(a[i])+carry;a[i]=uint(sum);carry=sum>>32;
     }
   }
@@ -94,11 +105,21 @@ static inline void mfe_round(thread uint* a,int cut) {
 // Materialize up to24 consecutive integer bits as an exact float word.
 static inline bool mfe_piece(thread const uint* a,int low,int high,
                               uint sign,thread float& out) {
-  uint m=0u;
-  for(int b=high;b>=low;b--) m=(m<<1)|mfe_bit(a,b);
+  if(high<low){out=as_type<float>(sign);return true;}
+  if(low<0 || high>=288)return false;
+  int width=high-low+1;
+  int idx=low>>5, off=low&31;
+  uint lo_w=0u, hi_w=0u;
+  for(int i=0;i<9;i++) {
+    if(i==idx) lo_w=a[i];
+    if(i==idx+1) hi_w=a[i];
+  }
+  ulong wide=ulong(lo_w)|(off>0?(ulong(hi_w)<<32):0ul);
+  uint mask=width>=32?0xffffffffu:((1u<<width)-1u);
+  uint m=uint(wide>>off)&mask;
   if(m==0u){out=as_type<float>(sign);return true;}
   int lead=31-int(clz(m)),exponent=low+lead-149;
-  if(exponent>127 || low<0)return false;
+  if(exponent>127)return false;
   uint bits=exponent>=-126
       ? (uint(exponent+127)<<23)|((m<<(23-lead))&0x7fffffu)
       : m<<low;
@@ -148,7 +169,7 @@ struct FlexDDVertex {
   FlexDD3 a, b, m;
 };
 
-static inline FlexDD flex_dd_source_add(FlexDD a, FlexDD b);
+static __attribute__((noinline)) FlexDD flex_dd_source_add(FlexDD a, FlexDD b);
 static inline FlexDD flex_dd_source_mul(FlexDD a, FlexDD b);
 static inline FlexDD flex_dd_source_sqrt(FlexDD value);
 static inline FlexDD flex_dd_source_div(FlexDD a, FlexDD b);
@@ -361,12 +382,17 @@ static __attribute__((noinline)) int flex_expansion_compare_value(
 // Three float components hold the resulting 53 bits without using unsupported
 // Metal `double`. This is for source-order mju_dot3 support selection only.
 static __attribute__((noinline)) FlexProjection53 flex_expansion_round53(
-    thread const float* expansion, int count) {
+    thread const float* raw_words, int raw_count) {
   FlexProjection53 exact;
-  if(mfe_round53(expansion,count,exact.hi,exact.mid,exact.low))return exact;
+  if(mfe_round53(raw_words,raw_count,exact.hi,exact.mid,exact.low))return exact;
 
   FlexProjection53 result=FlexProjection53{0.0f,0.0f,0.0f};
-  if (count<=0) return result;
+  if (raw_count<=0) return result;
+  thread float expansion[32];
+  thread float norm_scratch[32];
+  int count=0;
+  for (int i=0;i<raw_count;i++)
+    count=flex_expansion_add(expansion,count,raw_words[i],norm_scratch);
   // GrowExpansion preserves the exact sum, but cancellation can leave its
   // highest word overlapping the remaining words. Compress the leading
   // estimate before quantizing the tail: otherwise that tail can exceed
@@ -482,48 +508,8 @@ static inline FlexProjection53 flex_dd_product53(FlexDD a, FlexDD b) {
     uint sign=(as_type<uint>(a.hi)^as_type<uint>(b.hi))&0x80000000u;
     return FlexProjection53{as_type<float>(sign),0.0f,0.0f};
   }
-  // Keep every product residual normal during expansion arithmetic. Without
-  // scaling, subnormal product errors can decide a source-rounding tie but
-  // disappear before the expansion receives them.
-  int a_shift=20-flex_float_exponent(a.hi);
-  int b_shift=20-flex_float_exponent(b.hi);
-  a=flex_dd_scalbn(a,a_shift);
-  b=flex_dd_scalbn(b,b_shift);
-  thread float expansion[32];
-  thread float scratch[32];
-  int count=0;
-  float p=a.hi*b.hi;
-  count=flex_expansion_add(expansion,count,fma(a.hi,b.hi,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.hi*b.lo;
-  count=flex_expansion_add(expansion,count,fma(a.hi,b.lo,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.lo*b.hi;
-  count=flex_expansion_add(expansion,count,fma(a.lo,b.hi,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.hi*b.tail;
-  count=flex_expansion_add(expansion,count,fma(a.hi,b.tail,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.lo*b.lo;
-  count=flex_expansion_add(expansion,count,fma(a.lo,b.lo,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.lo*b.tail;
-  count=flex_expansion_add(expansion,count,fma(a.lo,b.tail,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.tail*b.hi;
-  count=flex_expansion_add(expansion,count,fma(a.tail,b.hi,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.tail*b.lo;
-  count=flex_expansion_add(expansion,count,fma(a.tail,b.lo,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  p=a.tail*b.tail;
-  count=flex_expansion_add(expansion,count,fma(a.tail,b.tail,-p),scratch);
-  count=flex_expansion_add(expansion,count,p,scratch);
-  FlexProjection53 rounded=flex_expansion_round53(expansion,count);
-  int undo=-a_shift-b_shift;
-  return FlexProjection53{flex_float_scalbn(rounded.hi,undo),
-                          flex_float_scalbn(rounded.mid,undo),
-                          flex_float_scalbn(rounded.low,undo)};
+  FlexDD p=flex_dd_source_fma(a,b,FlexDD{0.0f,0.0f,0.0f});
+  return FlexProjection53{p.hi,p.lo,p.tail};
 }
 
 static inline FlexDD flex_dd_source_mulsub(FlexDD a, FlexDD b,
@@ -535,31 +521,15 @@ static inline FlexDD flex_dd_source_mulsub(FlexDD a, FlexDD b,
   return flex_dd_source_fma(a,b,rounded_negative);
 }
 
-static inline FlexProjection53 flex_projection53_add(
+static __attribute__((noinline)) FlexProjection53 flex_projection53_add(
     FlexProjection53 a, FlexProjection53 b) {
-  thread float expansion[32];
-  thread float scratch[32];
-  int count=0;
-  count=flex_expansion_add(expansion,count,a.low,scratch);
-  count=flex_expansion_add(expansion,count,a.mid,scratch);
-  count=flex_expansion_add(expansion,count,a.hi,scratch);
-  count=flex_expansion_add(expansion,count,b.low,scratch);
-  count=flex_expansion_add(expansion,count,b.mid,scratch);
-  count=flex_expansion_add(expansion,count,b.hi,scratch);
-  return flex_expansion_round53(expansion,count);
+  thread float terms[6]={a.low,a.mid,a.hi,b.low,b.mid,b.hi};
+  return flex_expansion_round53(terms,6);
 }
 
-static inline FlexDD flex_dd_source_add(FlexDD a, FlexDD b) {
-  thread float expansion[32];
-  thread float scratch[32];
-  int count=0;
-  count=flex_expansion_add(expansion,count,a.lo,scratch);
-  count=flex_expansion_add(expansion,count,a.tail,scratch);
-  count=flex_expansion_add(expansion,count,a.hi,scratch);
-  count=flex_expansion_add(expansion,count,b.lo,scratch);
-  count=flex_expansion_add(expansion,count,b.tail,scratch);
-  count=flex_expansion_add(expansion,count,b.hi,scratch);
-  return flex_dd_from_projection53(flex_expansion_round53(expansion,count));
+static __attribute__((noinline)) FlexDD flex_dd_source_add(FlexDD a, FlexDD b) {
+  thread float terms[6]={a.lo,a.tail,a.hi,b.lo,b.tail,b.hi};
+  return flex_dd_from_projection53(flex_expansion_round53(terms,6));
 }
 
 // Preserve all three binary32 words representing a rounded binary64 source
@@ -587,23 +557,22 @@ static inline FlexDD flex_dd_source_muladd(FlexDD a, FlexDD b, FlexDD c) {
 // pair, then all terms are accumulated before the residual is rounded once.
 static __attribute__((noinline)) FlexDD flex_dd_division_residual(
     FlexDD a, FlexDD b, float q0, float q1) {
-  thread float expansion[32];
-  thread float scratch[32];
+  thread float terms[15];
   int count=0;
-  count=flex_expansion_add(expansion,count,a.tail,scratch);
-  count=flex_expansion_add(expansion,count,a.lo,scratch);
-  count=flex_expansion_add(expansion,count,a.hi,scratch);
+  terms[count++]=a.tail;
+  terms[count++]=a.lo;
+  terms[count++]=a.hi;
   float denominator[3]={b.tail,b.lo,b.hi};
   float quotient[2]={q0,q1};
   for (int qi=0;qi<2;qi++) {
     for (int bi=0;bi<3;bi++) {
       float product=denominator[bi]*quotient[qi];
       float error=fma(denominator[bi],quotient[qi],-product);
-      count=flex_expansion_add(expansion,count,-error,scratch);
-      count=flex_expansion_add(expansion,count,-product,scratch);
+      terms[count++]=-error;
+      terms[count++]=-product;
     }
   }
-  return flex_dd_from_projection53(flex_expansion_round53(expansion,count));
+  return flex_dd_from_projection53(flex_expansion_round53(terms,count));
 }
 
 // Return a source-rounded residual without first rounding the product. This is
@@ -613,23 +582,22 @@ static __attribute__((noinline)) FlexDD flex_dd_division_residual(
 // their exact high/error pairs before one final source rounding.
 static __attribute__((noinline)) FlexDD flex_dd_product_residual(
     FlexDD value, FlexDD a, FlexDD b) {
-  thread float expansion[32];
-  thread float scratch[32];
+  thread float terms[21];
   int count=0;
-  count=flex_expansion_add(expansion,count,value.tail,scratch);
-  count=flex_expansion_add(expansion,count,value.lo,scratch);
-  count=flex_expansion_add(expansion,count,value.hi,scratch);
+  terms[count++]=value.tail;
+  terms[count++]=value.lo;
+  terms[count++]=value.hi;
   float av[3]={a.tail,a.lo,a.hi};
   float bv[3]={b.tail,b.lo,b.hi};
   for (int i=0;i<3;i++) {
     for (int j=0;j<3;j++) {
       float product=av[i]*bv[j];
       float error=fma(av[i],bv[j],-product);
-      count=flex_expansion_add(expansion,count,-error,scratch);
-      count=flex_expansion_add(expansion,count,-product,scratch);
+      terms[count++]=-error;
+      terms[count++]=-product;
     }
   }
-  return flex_dd_from_projection53(flex_expansion_round53(expansion,count));
+  return flex_dd_from_projection53(flex_expansion_round53(terms,count));
 }
 
 // Match the arm64 contraction used by pinned 3.10 support constructors:
@@ -652,41 +620,33 @@ static __attribute__((noinline)) FlexDD flex_dd_source_fma(FlexDD a, FlexDD b, F
   a=flex_dd_scalbn(a,a_shift);
   b=flex_dd_scalbn(b,shift-a_shift);
   c=flex_dd_scalbn(c,shift);
-  thread float expansion[32];
-  thread float scratch[32];
-  int count=0;
-  float product=a.hi*b.hi;
-  count=flex_expansion_add(expansion,count,fma(a.hi,b.hi,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.hi*b.lo;
-  count=flex_expansion_add(expansion,count,fma(a.hi,b.lo,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.lo*b.hi;
-  count=flex_expansion_add(expansion,count,fma(a.lo,b.hi,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.hi*b.tail;
-  count=flex_expansion_add(expansion,count,fma(a.hi,b.tail,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.lo*b.lo;
-  count=flex_expansion_add(expansion,count,fma(a.lo,b.lo,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.lo*b.tail;
-  count=flex_expansion_add(expansion,count,fma(a.lo,b.tail,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.tail*b.hi;
-  count=flex_expansion_add(expansion,count,fma(a.tail,b.hi,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.tail*b.lo;
-  count=flex_expansion_add(expansion,count,fma(a.tail,b.lo,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  product=a.tail*b.tail;
-  count=flex_expansion_add(expansion,count,fma(a.tail,b.tail,-product),scratch);
-  count=flex_expansion_add(expansion,count,product,scratch);
-  count=flex_expansion_add(expansion,count,c.tail,scratch);
-  count=flex_expansion_add(expansion,count,c.lo,scratch);
-  count=flex_expansion_add(expansion,count,c.hi,scratch);
+  float p00=a.hi*b.hi, e00=fma(a.hi,b.hi,-p00);
+  float p01=a.hi*b.lo, e01=fma(a.hi,b.lo,-p01);
+  float p10=a.lo*b.hi, e10=fma(a.lo,b.hi,-p10);
+  float p11=a.lo*b.lo, e11=fma(a.lo,b.lo,-p11);
+  thread float terms[21];
+  int tcount=0;
+  if (a.tail==0.0f && b.tail==0.0f && isfinite(a.hi+a.lo+b.hi+b.lo)) {
+    terms[0]=e00; terms[1]=p00; terms[2]=e01; terms[3]=p01;
+    terms[4]=e10; terms[5]=p10; terms[6]=e11; terms[7]=p11;
+    terms[8]=c.tail; terms[9]=c.lo; terms[10]=c.hi;
+    tcount=11;
+  } else {
+    float p02=a.hi*b.tail, e02=fma(a.hi,b.tail,-p02);
+    float p12=a.lo*b.tail, e12=fma(a.lo,b.tail,-p12);
+    float p20=a.tail*b.hi, e20=fma(a.tail,b.hi,-p20);
+    float p21=a.tail*b.lo, e21=fma(a.tail,b.lo,-p21);
+    float p22=a.tail*b.tail, e22=fma(a.tail,b.tail,-p22);
+    terms[0]=e00; terms[1]=p00; terms[2]=e01; terms[3]=p01;
+    terms[4]=e10; terms[5]=p10; terms[6]=e02; terms[7]=p02;
+    terms[8]=e11; terms[9]=p11; terms[10]=e12; terms[11]=p12;
+    terms[12]=e20; terms[13]=p20; terms[14]=e21; terms[15]=p21;
+    terms[16]=e22; terms[17]=p22;
+    terms[18]=c.tail; terms[19]=c.lo; terms[20]=c.hi;
+    tcount=21;
+  }
   return flex_dd_scalbn(
-      flex_dd_from_projection53(flex_expansion_round53(expansion,count)),-shift);
+      flex_dd_from_projection53(flex_expansion_round53(terms,tcount)),-shift);
 }
 
 static inline FlexDD flex_dd_source_dot3(FlexDD3 a, FlexDD3 b) {

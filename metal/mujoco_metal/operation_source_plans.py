@@ -8067,7 +8067,7 @@ def compile_constructor_flex_terms(model, *, recipe, device='mps'):
         shapes[field] = tuple(shape)
     for field, name, dtype in (('_vert_local', 'vert', 'float32'), ('_vert0', 'vert0', 'float32'), ('_vertbodyid', 'vertbodyid', 'int64'), ('_vertbodyid32', 'vertbodyid', 'int32'), ('_edge', 'edge', 'int64'), ('_recovery_edge', 'edge', 'int32'), ('_edge_length0', 'edge_length0', 'float32'), ('_edge_invweight0', 'edge_invweight0', 'float32'), ('_edgestiffness', 'edgestiffness', 'float32'), ('_edgedamping', 'edgedamping', 'float32'), ('_edgeequality', 'edgeequality', 'int32'), ('_edge_rigid', 'edge_rigid', 'bool'), ('_radius', 'radius', 'float32'), ('_vertmetric', 'vertmetric', 'float32'), ('_node_local', 'node', 'float32'), ('_node0', 'node0', 'float32'), ('_nodebodyid', 'nodebodyid', 'int64'), ('_nodebodyid32', 'nodebodyid', 'int32')):
         add(field, tuple(np.asarray(getattr(d, name)).shape), dtype)
-    for field, shape in (('_vert_local_low', (V, 3)), ('_vert_local_tail', (V, 3)), ('_edge_length0_low', (E,)), ('_edge_length0_tail', (E,)), ('_node_local_low', (NN, 3)), ('_node_local_tail', (NN, 3))):
+    for field, shape in (('_vert_local_low', (V, 3)), ('_vert_local_tail', (V, 3)), ('_edge_length0_low', (E,)), ('_edge_length0_tail', (E,)), ('_node_local_low', (NN, 3)), ('_node_local_tail', (NN, 3)), ('_node0_low', (NN, 3))):
         add(field, shape)
     for field, shape, dtype in (('_vert_centered', (V,), 'bool'), ('_vert_centered32', (V,), 'int32'), ('_node_centered', (NN,), 'bool'), ('_node_centered32', (NN,), 'int32'), ('_edge_flexid', (E,), 'int64'), ('_vert_flexid', (V,), 'int64')):
         add(field, shape, dtype)

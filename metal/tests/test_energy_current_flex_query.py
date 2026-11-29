@@ -57,8 +57,8 @@ def test_current_flex_energy_matches_source_and_restores_prepared_buffers(
   before_mass = _host(mass)
   if failure:
     original, calls = sim._sensor_values_impl, []
-    def fail_after_native_query():
-      result = original()
+    def fail_after_native_query(**kwargs):
+      result = original(**kwargs)
       assert result is not None
       calls.append(True)
       raise RuntimeError('completed flex energy query fault')

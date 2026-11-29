@@ -1,6 +1,6 @@
 # Development milestone status
 
-The source backend is experimental. **13 of the 16 milestones 005–020 are accepted: 005 (classification/support
+The source backend is experimental. **14 of the 16 milestones 005–020 are accepted: 005 (classification/support
 contract), 006 (state/model lifecycle), 007 (built-in actuation and rigid
 transmissions), 008 (spatial tendon mechanics under the admitted-model and
 integrated Euler contracts), 009 (rigid constraints and mixed composition),
@@ -10,8 +10,9 @@ collision across compiled octrees, five bundled SDF providers and all eight rigi
 014 (constraint solvers, cones, warm starts, exact impedance, no-slip and island options),
 015 (Euler/RK4/implicitfast/implicit integrators, velocity derivatives, inertia-box and ellipsoid fluid, and actuator/sensor history delay lines),
 016 (POS/VEL/ACC sensor families, standalone sensor stages, spatial/camera/tactile queries, and independent geom-distance and ray/multi-ray pipelines),
-and 017 (model-derived scalable capacities, component block-sparse mass and restarted-GMRES operators, dense/CSR/auto constraint Jacobians, candidate compaction, and device-owned multi-tree sleep/wake scheduling).**
-Milestones 018–020 remain open; acceptance of state ownership does not qualify
+017 (model-derived scalable capacities, component block-sparse mass and restarted-GMRES operators, dense/CSR/auto constraint Jacobians, candidate compaction, and device-owned multi-tree sleep/wake scheduling),
+and 018 (1D/2D/3D direct, Q1 trilinear and Q2 quadratic deformables, shells, elasticity/damping, flex equalities, rigid/mesh/hfield/SDF/self/cross-flex collisions with dynamic BVH traversal and 53-bit FPS contact selection, explicit/implicit integrators, and checkpoint replay).**
+Milestones 019–020 remain open; acceptance of state ownership does not qualify
 their remaining numerical feature compositions. Earlier bounded profiles and selected
 native fixtures have passed independent checks.
 
@@ -30,7 +31,7 @@ native fixtures have passed independent checks.
 | 015 | Integrators and forces | Qualified: 12-case Euler/RK4/implicitfast/implicit × PGS/CG/Newton integrated mixture + replay, ellipsoid & inertia-box fluid across all 4 integrators + mjDSBL_EULERDAMP, analytical velocity derivatives vs central FD, mjSTATE_HISTORY interp 0/1/2 delay lines + replay, 4th-order RK4 refinement, and 600-step tide jellyfish/loaded replay/1x GIF |
 | 016 | Sensors and queries | Qualified: 740 active existing checks + 5 qualification checks; complete POS/VEL/ACC families, standalone sensor stages, spatial/camera/tactile/cutoff evaluation, mj_geomDistance and mj_ray/mj_multiRay across primitives/mesh/hfield/SDF, and 600-step pinball table/loaded replay/1x GIF |
 | 017 | Capacity, sparse execution and sleep | Qualified: 212 existing checks + 5 qualification checks; model-derived capacities (>64 DOFs, >16 pairs, >24 slots, >256 rows), component block-sparse/GMRES operators, dense/CSR/auto packed Jacobians across PGS/CG/Newton, candidate compaction, multi-tree sleep/wake/replay, and scalable marble factory & plinko GIFs |
-| 018 | Deformables | Material, interpolation, attachment and collision paths implemented; complete geometry/integrator/lifecycle matrix open |
+| 018 | Deformables | Qualified: 41 flex suites + 9 qualification checks; 1D/2D/3D direct, Q1 trilinear and Q2 quadratic deformables and shells, edge/stretch/bending/corotational elasticity and damping, mjEQ_FLEX/FLEXVERT/FLEXSTRAIN equalities, rigid/mesh/hfield/SDF/self/cross-flex contact narrowphase with dynamic BVH mj_collideTree and 53-bit FPS selection across dense/CSR Jacobians, explicit/implicit integrators, replay/reset, and 300-step deformable cable cradle GIF |
 | 019 | APIs and extensions | Expanded package APIs and bundled adapters implemented; full native/host and extension composition gate open |
 | 020 | Distribution and demos | Source demos and packaging support present; final clean-wheel/native/demo gates open |
 

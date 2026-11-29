@@ -3731,6 +3731,8 @@ class MetalCoupledConstraints:
                 dispatch_solver_bound(mass_input, smooth_input)
 
         def dispatch_solver_bound(mass_input, smooth_input=None):
+            if nr > 512 and not d.dense_path:
+                self._fill_world_masked(w['workspace_debug'], world_mask, width=nr * nr, stride=self._debug_stride, offset=0)
             with _mass_residual_input_stage(solver_dims, has_mass_residuals):
                 self._final_refresh_trace_dispatch_begin()
                 solve_fn(mass_input.reshape(-1), (solver_acceleration_input if smooth_input is None else smooth_input).reshape(-1), qpos.reshape(-1), qvel.reshape(-1), (self._eq_active_default if eq_active is None else eq_active).reshape(-1), self._constants['joint_qposadr'], self._constants['qpos0'], self._constants['joint_dofadr'], self._constants['joint_limited'], self._constants['joint_limit_params'], self._constants['joint_sol_params'], self._constants['dof_frictionloss'], self._constants['dof_invweight0'], self._constants['dof_sol_params'], self._constants['eq_obj'], self._constants['eq_data'], self._constants['eq_sol_params'], w['contact_jacobian'], w['contact_row_data'], self._constants['contact_friction'], self._constants['contact_condim'], solver_dims, self._constants['solver_params'], w['out_force'], w['out_acc'], w['out_status'], w['out_diagnostics'], w['out_contact_force'], packed_slots, w['workspace_J'], w['workspace_debug'], threads=(b,), group_size=(1,))
@@ -4161,6 +4163,8 @@ class MetalCoupledConstraints:
                     dispatch_solver_bound(mass_input, smooth_input)
     
             def dispatch_solver_bound(mass_input, smooth_input=None):
+                if nr > 512 and not self.descriptor.dense_path:
+                    self._fill_world_masked(w['workspace_debug'], world_mask, width=nr * nr, stride=self._debug_stride, offset=0)
                 with _mass_residual_input_stage(solver_dims, has_mass_residuals):
                     self._final_refresh_trace_dispatch_begin()
                     solve_fn(mass_input.reshape(-1), (smooth_solver_input if smooth_input is None else smooth_input).reshape(-1), qpos.reshape(-1), qvel.reshape(-1), eq_active_tensor.reshape(-1), self._constants['joint_qposadr'], self._constants['qpos0'], self._constants['joint_dofadr'], self._constants['joint_limited'], self._constants['joint_limit_params'], self._constants['joint_sol_params'], self._constants['dof_frictionloss'], self._constants['dof_invweight0'], self._constants['dof_sol_params'], self._constants['eq_obj'], self._constants['eq_data'], self._constants['eq_sol_params'], w['contact_jacobian'], w['contact_row_data'], self._constants['contact_friction'], self._constants['contact_condim'], self._constants['solver_dims'], self._constants['solver_params'], w['out_force'], w['out_acc'], w['out_status'], w['out_diagnostics'], w['out_contact_force'], packed_slots, w['workspace_J'], w['workspace_debug'], threads=(b,), group_size=(1,))

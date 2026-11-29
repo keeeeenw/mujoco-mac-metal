@@ -78,6 +78,7 @@ def _complete_dynamics(obj, poses):
       "root_com": torch.zeros((batch, model.nbody, 3)),
       "cdof": torch.zeros((batch, model.nv, 6)),
       "pose_status": torch.zeros((batch,), dtype=torch.int32),
+      "source_rigid": torch.zeros(obj._position_shapes["source_rigid"]),
       "mass_matrix": torch.zeros((batch, model.nv, model.nv)),
       "mass_matrix_low": torch.zeros((batch, model.nv, model.nv)),
   }

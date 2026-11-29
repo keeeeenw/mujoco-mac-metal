@@ -144,7 +144,7 @@ def test_capacity_counts_triple_vertex_argument_storage():
   assert sizes["flex_contact.zero_vertex_residual"] == (
       2 * 2 * model.nflexvert * 3)
   assert sizes["flex_contact.zero_geom_residual"] == 2 * 2 * model.ngeom * 3
-  assert sizes["fk.dims"] == 61
+  assert sizes["fk.dims"] == 65
   # Pose residuals belong to the output arena; auxiliary owns only mocap,
   # body maps, tree flags, and cache flags. Count each allocation once.
   assert sizes["fk.auxiliary"] == (
@@ -157,7 +157,7 @@ def test_capacity_counts_triple_vertex_argument_storage():
                          + max(2 * model.ngeom * 9, 1))
                   + 3 * (max(2 * model.nsite * 3, 1)
                          + max(2 * model.nsite * 4, 1))
-                  + 2 * max(2 * model.njnt * 3, 1))
+                  + 6 * max(2 * model.njnt * 3, 1))
   assert sizes["fk.pose_output_arena"] == output_words
   estimate = estimate_capacity(model, 2, npairs=3, nslots=5, nr=20)
   owned = dict(estimate.memory_breakdown)

@@ -2160,3 +2160,62 @@ checkpoint restore replay, and fresh GIF
 600-step `marble_plinko` check and fresh GIF
 (`237f0c3e681e517a0e4a7d244bf84d2f0f51b92b31dd451dd33e01539dec7d10`) pass with
 maximum `qpos` error `1.0701e-7`. **Milestone 018 is next.**
+
+## Sequential deformable/flex physics qualification (018) — 2026-11-29
+
+Milestone 018 is accepted for native deformable (`flex` and `flexcomp`)
+simulation on Apple Silicon Metal against the installed pinned MuJoCo 3.10.0 CPU
+engine (`libmujoco.3.10.0.dylib`), with MPS CPU fallback disabled
+(`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host physics fallback. Earlier
+milestones 005–017 retain their recorded producing revisions; Milestones
+019–020 remain open.
+
+Coverage spans:
+- 1D cables, 2D triangle/quadrilateral sheets and Crouzeix-Raviart shells, and
+  3D tetrahedral/hexahedral volumes across direct vertex DOFs, trilinear (`Q1`),
+  and quadratic (`Q2`) nodal interpolation (`mju_shellTFIWeights` and full
+  27-node tensor-product bases) with pinned rigid-body attachments.
+- Edge spring-dampers, 2D/3D Saint-Venant/Neo-Hookean/linear stretch and bending
+  stencils, 48-bit paired corotational FE stiffness/damping forces, and
+  bilateral `mjEQ_FLEX`, `mjEQ_FLEXVERT`, and `mjEQ_FLEXSTRAIN` equalities.
+- Native flex collision across planes, primitives, convex meshes, heightfields,
+  compiled/bundled SDFs (with Halton/Frank-Wolfe source-order precontact
+  filtering), internal vertex-element contacts, and self/cross-flex simplex
+  narrowphase across dense and CSR (`mjJAC_SPARSE`) Jacobians, explicit and
+  implicit integrators (`Euler`, `RK4`, `implicitfast`, `implicit`), bitwise
+  checkpoint replay, and masked/full resets.
+
+Targeted runtime repairs resolved five numerical and scheduling bottlenecks
+uncovered during qualification:
+1. Extracted shared simplex GJK/EPA routines in `common_ccd_core.metal` into
+   `static __attribute__((noinline))` functions, cutting cold Metal shader
+   compilation from multi-minute inlining blowups to ~1.7s with warm PSO cache
+   reuse.
+2. Preserved 48-bit paired rest-node (`_node0_low`) and translated-node
+   (`_node_xpos_low`) coordinates through `flex_interp_force`
+   (`flex_material.metal` and `flex.py`), eliminating float32 translation
+   cancellation (`1.27e-2` down to `7.65e-10`) on rigidly offset Q2 elements.
+3. Restored float64 `_contact_parameters` lowering and upgraded
+   `flex_diag_side_weight` (`flex_contact.metal`) and `(1 - imp) / imp`
+   regularization (`flex_contact_rows.py` + `flex_contact_rows.metal`) to 48-bit
+   paired arithmetic, bringing 50-slot Q2 tetrahedral `efc_R` within `1.84e-6`
+   of pinned float64 CPU output.
+4. Added standalone dynamic cross-flex BVH refit (`mj_flex` +
+   `mj_updateDynamicBVH`), `mj_collideTree` surface-area traversal, and 53-bit
+   `filterFlexContacts` FPS selection in `flex_bvh_select.metal`, plus MPS
+   command-buffer synchronization boundaries for large (`>= 512`-slot) contact
+   passes to avoid macOS `IOGPU` 6-second command-buffer watchdog timeouts.
+5. Scaled `model_component_capacity_limits` memory budgets in `capacity.py` for
+   retained row-matrix views so post-step `restore` and `reset` transactions
+   succeed cleanly on multi-thousand-row deformable models.
+
+All 41 deformable test suites (including `test_flex_018.py`,
+`test_flex_material_parity.py`, `test_flex_contact_rows.py` [206 items],
+`test_flex_selector_native_b3_018.py`, `test_flex_interpolated_pair_018.py`
+[23/23 items], and `test_flex_qualification_018.py` [9/9 items]) pass with zero
+failures.
+
+The 300-step `deformable_cable_cradle` native vs CPU check and fresh GIF
+(`f421e9e1389f6d9612d10335bace55025e44e2416ebab2154c390e9fea8c0635`) pass with
+maximum `qpos` error `2.0581e-7 m`, maximum edge-length error `2.1020e-3 m`,
+and `0.7916 m` lateral excursion. **Milestone 019 is next.**

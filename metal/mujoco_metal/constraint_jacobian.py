@@ -188,19 +188,24 @@ def materialize_packed_jacobian_torch(torch, storage, batch_size, layout, patter
         return torch.stack(result, dim=0)
     if pattern is None or pattern.nr != layout.nr or pattern.nnz != layout.nnz:
         raise ValueError('materialization pattern does not match packed layout')
-    for row in range(layout.nr):
-        begin = int(pattern.row_offsets[row])
-        end = int(pattern.row_offsets[row + 1])
-        if begin == end:
-            continue
-        cols = torch.as_tensor(pattern.columns[begin:end].copy(), dtype=torch.int64, device=storage.device)
-        slot = torch.arange(begin, end, dtype=torch.int64, device=storage.device)
-        values_by_world = []
-        for world in range(b):
-            base = world * layout.stride_words + layout.values_offset
-            values_by_world.append(storage[base + slot])
-        vals = torch.stack(values_by_world, dim=0)
-        dense[:, row, cols] = vals
+    if layout.nnz == 0:
+        return dense
+    counts = np.diff(np.asarray(pattern.row_offsets, dtype=np.int64))
+    row_idx = torch.as_tensor(
+        np.repeat(np.arange(layout.nr, dtype=np.int64), counts),
+        dtype=torch.int64,
+        device=storage.device,
+    )
+    col_idx = torch.as_tensor(
+        np.asarray(pattern.columns, dtype=np.int64).copy(),
+        dtype=torch.int64,
+        device=storage.device,
+    )
+    records = storage[:b * layout.stride_words].reshape(b, layout.stride_words)
+    vals = records[:, layout.values_offset:layout.values_offset + layout.nnz]
+    if vals.dtype != dtype:
+        vals = vals.to(dtype)
+    dense[:, row_idx, col_idx] = vals
     return dense
 
 def packed_jacobian_scatter_rows_torch(torch, storage, batch_size, layout, pattern, source_rows, row_start, *, source_row_start=0, row_count=None, active=None, world_mask=None):

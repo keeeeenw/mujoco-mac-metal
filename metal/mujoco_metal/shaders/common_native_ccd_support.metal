@@ -1249,8 +1249,64 @@ static inline bool common_ccd_face_below_source_limit(
          flex_dd_compare_exact(face.dist2_dd,limit)<0;
 }
 
-static inline FlexDD mpr_dot(FlexDD3 a, FlexDD3 b);
-static __attribute__((noinline)) FlexDD3 mpr_triangle_closest(FlexDD3 a,FlexDD3 b,FlexDD3 c);
+#ifndef MUJOCO_METAL_MPR_TRIANGLE_CLOSEST_DEFINED
+#define MUJOCO_METAL_MPR_TRIANGLE_CLOSEST_DEFINED
+static inline bool mpr_zero(FlexDD a) {
+  return flex_dd_compare_exact(flex_dd_abs(a),flex_dd(0x1p-52f))<0;
+}
+static inline bool mpr_eq(FlexDD a, FlexDD b) {
+  FlexDD difference=flex_dd_abs(flex_dd_source_sub(a,b));
+  if (mpr_zero(difference)) return true;
+  a=flex_dd_abs(a); b=flex_dd_abs(b);
+  return flex_dd_compare_exact(difference,flex_dd_source_mul(
+      flex_dd(0x1p-52f),flex_dd_compare_exact(a,b)>0?a:b))<0;
+}
+static inline FlexDD3 mpr_add(FlexDD3 a, FlexDD3 b) {
+  return FlexDD3{flex_dd_source_add(a.x,b.x),flex_dd_source_add(a.y,b.y),
+                 flex_dd_source_add(a.z,b.z)};
+}
+static inline FlexDD3 mpr_sub(FlexDD3 a, FlexDD3 b) {
+  return flex_dd3_source_sub(a,b);
+}
+static inline FlexDD3 mpr_scale(FlexDD3 a, FlexDD b) {
+  return FlexDD3{flex_dd_source_mul(a.x,b),flex_dd_source_mul(a.y,b),
+                 flex_dd_source_mul(a.z,b)};
+}
+static inline FlexDD mpr_dot(FlexDD3 a, FlexDD3 b) {
+  return flex_dd_source_fma(a.z,b.z,flex_dd_source_fma(a.y,b.y,
+      flex_dd_source_mul(a.x,b.x)));
+}
+static __attribute__((noinline)) FlexDD3 mpr_segment_closest(FlexDD3 a,FlexDD3 b) {
+  FlexDD3 direction=mpr_sub(b,a);
+  FlexDD t=flex_dd_source_div(flex_dd_neg(mpr_dot(a,direction)),mpr_dot(direction,direction));
+  if (mpr_zero(t) || flex_dd_compare_exact(t,flex_dd(0))<0) return a;
+  if (mpr_eq(t,flex_dd(1)) || flex_dd_compare_exact(t,flex_dd(1))>0) return b;
+  return mpr_add(mpr_scale(direction,t),a);
+}
+static __attribute__((noinline)) FlexDD3 mpr_triangle_closest(FlexDD3 a,FlexDD3 b,FlexDD3 c) {
+  FlexDD3 d1=mpr_sub(b,a),d2=mpr_sub(c,a);
+  FlexDD v=mpr_dot(d1,d1),w=mpr_dot(d2,d2),p=mpr_dot(a,d1),q=mpr_dot(a,d2),r=mpr_dot(d1,d2);
+  FlexDD determinant=flex_dd_source_fma(w,v,flex_dd_neg(flex_dd_source_mul(r,r)));
+  FlexDD s=flex_dd(-1),t=flex_dd(-1);
+  if (!mpr_zero(determinant)) {
+    s=flex_dd_source_div(flex_dd_source_fma(q,r,flex_dd_neg(flex_dd_source_mul(w,p))),determinant);
+    t=flex_dd_source_div(flex_dd_source_fma(flex_dd_neg(s),r,flex_dd_neg(q)),w);
+  }
+  FlexDD sum=flex_dd_source_add(s,t);
+  if ((mpr_zero(s)||flex_dd_compare_exact(s,flex_dd(0))>0) &&
+      (mpr_eq(s,flex_dd(1))||flex_dd_compare_exact(s,flex_dd(1))<0) &&
+      (mpr_zero(t)||flex_dd_compare_exact(t,flex_dd(0))>0) &&
+      (mpr_eq(t,flex_dd(1))||flex_dd_compare_exact(t,flex_dd(1))<0) &&
+      (mpr_eq(sum,flex_dd(1))||flex_dd_compare_exact(sum,flex_dd(1))<0))
+    return mpr_add(mpr_add(a,mpr_scale(d1,s)),mpr_scale(d2,t));
+  FlexDD3 result=mpr_segment_closest(a,b),next=mpr_segment_closest(a,c);
+  FlexDD distance=mpr_dot(result,result),next_distance=mpr_dot(next,next);
+  if (flex_dd_compare_exact(next_distance,distance)<0) {result=next;distance=next_distance;}
+  next=mpr_segment_closest(b,c);
+  if (flex_dd_compare_exact(mpr_dot(next,next),distance)<0) result=next;
+  return result;
+}
+#endif
 
 static inline CommonCCDEpaResult common_ccd_source_epa(
     thread const CommonCCDVertex* seed, int seed_count,

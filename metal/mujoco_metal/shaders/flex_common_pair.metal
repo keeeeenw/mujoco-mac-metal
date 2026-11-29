@@ -61,7 +61,7 @@ kernel void flex_contact_detect_common_element_pair(
     device float* epa_float_workspace [[buffer(25)]],
     device int* epa_int_workspace [[buffer(26)]],
     device const float* flex_radius_low [[buffer(27)]],
-    device const float* geom_size_low [[buffer(28)]],
+    device float* contact_pos_low_tail [[buffer(28)]],
     device const float* candidate_margin_gap_low [[buffer(29)]],
     constant float* ccd_tolerance_low [[buffer(30)]],
     uint tid [[thread_position_in_grid]]) {
@@ -85,9 +85,14 @@ kernel void flex_contact_detect_common_element_pair(
   if (count1<2 || count2<2 || (count1==2 && count2==2)) return;
   active[tid]=0;
   distance[tid]=0.0f;
+  int pwords=int(tid)*3, stride3=batch*nslot*3;
   for (int k=0;k<3;k++) {
     contact_pos[3*tid+k]=0.0f;
     candidate_selection_pos[3*tid+k]=0.0f;
+    contact_pos_low_tail[pwords+k]=0.0f;
+    contact_pos_low_tail[stride3+pwords+k]=0.0f;
+    contact_pos_low_tail[2*stride3+pwords+k]=0.0f;
+    contact_pos_low_tail[3*stride3+pwords+k]=0.0f;
     contact_normal[3*tid+k]=0.0f;
     contact_frame[9*tid+k]=0.0f;
     contact_frame[9*tid+3+k]=0.0f;
@@ -198,13 +203,14 @@ kernel void flex_contact_detect_common_element_pair(
       reinterpret_cast<device const float*>(candidate_nodes2),geom_hull_info,
       vertices,nullptr,faces,face_map,horizon,stack,vertex_capacity,face_capacity,
       horizon_capacity,stack_capacity,contact,nullptr,nullptr,
-      ignored_epa_support_count,ignored_epa_face_count);
+      ignored_epa_support_count,ignored_epa_face_count,false);
   if (epa.status==1) return;  // Pinned EPA produced no penetrating witness.
   if (epa.status!=0 || !isfinite(contact.dist)) {
     narrowphase_status[tid]=35;
     return;
   }
-  float contact_dist=contact.dist+(threshold.hi+threshold.lo+threshold.tail);
+  FlexDD exact_dist=flex_dd_source_sub(threshold,epa.distance);
+  float contact_dist=(exact_dist.hi+exact_dist.lo)+exact_dist.tail;
   float3 q=contact.pos, n=contact.normal, t1=contact.t1, t2=contact.t2;
   float radius1=a.size[0].hi+a.size[0].lo+a.size[0].tail;
   float radius2=b.size[0].hi+b.size[0].lo+b.size[0].tail;
@@ -219,11 +225,21 @@ kernel void flex_contact_detect_common_element_pair(
   flex_barycentric(target1-center1f,relative1,count1,weights1);
   flex_barycentric(target2-center2f,relative2,count2,weights2);
   make_frame(n,t1,t2);
-  active[tid]=contact_dist<=threshold.hi+threshold.lo+threshold.tail;
+  bool hit=contact_dist<=threshold.hi+threshold.lo+threshold.tail;
+  active[tid]=hit;
   distance[tid]=contact_dist;
+  FlexDD dist_residual=flex_dd_source_sub(exact_dist,flex_dd(contact_dist));
+  if (hit) {
+    contact_pos_low_tail[2*stride3+pwords+0]=dist_residual.hi;
+    contact_pos_low_tail[3*stride3+pwords+0]=dist_residual.lo+dist_residual.tail;
+  }
   for (int k=0;k<3;k++) {
     contact_pos[3*tid+k]=q[k];
     candidate_selection_pos[3*tid+k]=q[k];
+    FlexDD pval=k==0 ? epa.position.x : (k==1 ? epa.position.y : epa.position.z);
+    FlexDD pres=flex_dd_source_sub(pval,flex_dd(q[k]));
+    contact_pos_low_tail[pwords+k]=hit ? pres.hi : 0.0f;
+    contact_pos_low_tail[stride3+pwords+k]=hit ? pres.lo+pres.tail : 0.0f;
     contact_normal[3*tid+k]=n[k];
     contact_frame[9*tid+k]=n[k];
     contact_frame[9*tid+3+k]=t1[k];

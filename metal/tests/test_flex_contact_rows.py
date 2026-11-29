@@ -4086,7 +4086,7 @@ def test_native_sphere_capsule_detector_and_rows_match_pinned_B2():
     # intentionally empty; the dedicated P2 fixture below exercises that
     # separate production branch.
     assert int(ccd_trace[env, slot, 2]) == 0
-    assert int(ccd_trace[env, slot, 55]) == 1
+    assert int(ccd_trace[env, slot, 43]) == 22
     np.testing.assert_allclose(
         distances[env, slot], float(contact.dist), rtol=0, atol=3e-6)
     np.testing.assert_allclose(
@@ -4162,10 +4162,12 @@ def test_native_flexedge_sphere_uses_direct_segment_route_not_gjk():
       & (descriptor.elem1 == 0))[0])
   assert bool(result["active"][0, slot].item())
   trace = result["ccd_trace"][0, slot].cpu().numpy()
-  # Flex-edge candidates are handled by the direct segment/capsule producer;
-  # the tetrahedron-specific GJK/EPA trace is intentionally untouched. A CPU
-  # mjc_ccd oracle's simplex count does not imply native P2 execution.
-  np.testing.assert_array_equal(trace, np.zeros_like(trace))
+  # Flex-edge candidates are handled by the direct segment/capsule producer
+  # (route breadcrumb 22 in trace[40:44]); the tetrahedron-specific GJK/EPA
+  # trace words remain untouched at zero.
+  assert tuple(map(int, trace[40:44])) == (2, 2, 2, 22)
+  np.testing.assert_array_equal(trace[:40], np.zeros_like(trace[:40]))
+  np.testing.assert_array_equal(trace[44:], np.zeros_like(trace[44:]))
 
 
 @pytest.mark.gpu
@@ -4278,8 +4280,8 @@ def test_native_public_sphere_flex_edge_cc_trajectory_B2():
 def test_dynamic_shell_diagonal_source_has_all_pinned_tfi_terms():
   shader = (Path(__file__).parents[1] / "mujoco_metal" / "shaders"
             / "flex_contact.metal").read_text()
-  start = shader.index("inline float flex_diag_basis_node(")
-  end = shader.index("inline float flex_diag_side_weight(", start)
+  start = shader.index("inline FlexPair2 flex_diag_basis_node(")
+  end = shader.index("FlexPair2 flex_diag_side_weight(", start)
   source = shader[start:end]
   # MuJoCo mju_shellTFIWeights has 6 face, 12 edge-correction, and
   # 8 corner contributions. The final two corners were omitted from the

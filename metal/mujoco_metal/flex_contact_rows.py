@@ -74,6 +74,41 @@ class FlexContactRows:
         (self.batch_size, self.nslot, 2), dtype=torch.float32,
         device=self.device)
     self._solimp = static(descriptor.solimp, torch.float32)
+    d_64 = np.clip(np.asarray(descriptor.solimp, dtype=np.float64)[:, :2],
+                   1.0e-4, 0.9999)
+    c_64 = np.clip(1.0 - d_64, 1.0e-4, 0.9999)
+    if isinstance(model, mujoco.MjModel) and self.nslot:
+      from .flex_contact import _contact_parameters
+      for slot in range(self.nslot):
+        f1 = int(descriptor.flex1[slot])
+        f2 = int(descriptor.flex2[slot])
+        g = int(descriptor.geom[slot])
+        if f1 < 0:
+          continue
+        item1 = ("geom", g) if g >= 0 else ("flex", f1)
+        item2 = ("flex", f1) if g >= 0 else ("flex", f2 if f2 >= 0 else f1)
+        _, _, imp64, _ = _contact_parameters(model, item1, item2, as_float64=True)
+        imp64 = np.asarray(imp64, dtype=np.float64)
+        if np.array_equal(imp64.astype(np.float32),
+                          np.asarray(descriptor.solimp[slot], dtype=np.float32)):
+          d_slot = np.clip(imp64[:2], 1.0e-4, 0.9999)
+          d_64[slot] = d_slot
+          c_64[slot] = np.clip(1.0 - d_slot, 1.0e-4, 0.9999)
+    c_hi = c_64.astype(np.float32)
+    c_lo = (c_64 - c_hi.astype(np.float64)).astype(np.float32)
+    d_hi = d_64.astype(np.float32)
+    d_lo = (d_64 - d_hi.astype(np.float64)).astype(np.float32)
+    solimp_comp = np.zeros((self.nslot, 8), dtype=np.float32)
+    if self.nslot:
+      solimp_comp[:, 0] = c_hi[:, 0]
+      solimp_comp[:, 1] = c_lo[:, 0]
+      solimp_comp[:, 2] = c_hi[:, 1]
+      solimp_comp[:, 3] = c_lo[:, 1]
+      solimp_comp[:, 4] = d_hi[:, 0]
+      solimp_comp[:, 5] = d_lo[:, 0]
+      solimp_comp[:, 6] = d_hi[:, 1]
+      solimp_comp[:, 7] = d_lo[:, 1]
+    self._solimp_comp = static(solimp_comp, torch.float32)
     self._margin = static(descriptor.margin, torch.float32)
     self._active_i32 = torch.empty(
         (self.batch_size, self.nslot), dtype=torch.int32, device=self.device)
@@ -295,6 +330,7 @@ class FlexContactRows:
           self.row_cone.reshape(-1), self.row_friction.reshape(-1),
           self._surface_velocity_input.reshape(-1),
           self.row_surface_velocity.reshape(-1),
+          self._solimp_comp.reshape(-1),
           threads=(b*s,), group_size=(128,))
     self._has_assembly = True
     return self._result()
