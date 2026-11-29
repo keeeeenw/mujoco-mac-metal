@@ -144,7 +144,7 @@ def test_invalid_quaternion_and_feature_registry_is_host_only():
   )
   assert any(
       row.name == "integrators/stepping"
-      and row.qualification == Qualification.UNQUALIFIED
+      and row.qualification == Qualification.GPU_QUALIFIED
       for row in inventory
   )
   assert any(row.name == "mjtJoint.mjJNT_FREE" for row in inventory)

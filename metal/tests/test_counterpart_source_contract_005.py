@@ -94,7 +94,7 @@ def test_active_material_requirement_retains_all_physics_witnesses():
   from mujoco_metal.registry import REQUIREMENTS, Qualification
   row = next(row for row in REQUIREMENTS if row.id == 'REQ-FLEX-001')
   assert row.source_ref == 'mujoco_metal/flex.py:MetalFlex'
-  assert row.qualification == Qualification.UNQUALIFIED
+  assert row.qualification == Qualification.GPU_QUALIFIED
   assert set(row.tests) >= {
       'test_flex_material_parity.py', 'test_flex_integrator_lifecycle.py',
       'test_active_material_invariants_018.py', 'test_active_material_energy_018.py'}

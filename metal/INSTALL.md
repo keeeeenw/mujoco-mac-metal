@@ -89,7 +89,8 @@ repository checkout:
 
 ```sh
 mujoco-metal demo --list
-mujoco-metal demo haptic_calligraphy --mode cpu --headless --steps 120
+mujoco-metal demo humanoid_workcell --mode cpu --headless --check --steps 75
+PYTORCH_ENABLE_MPS_FALLBACK=0 mujoco-metal demo humanoid_workcell --mode metal --headless --check --steps 75
 PYTORCH_ENABLE_MPS_FALLBACK=0 mujoco-metal demo haptic_calligraphy --mode metal --headless --steps 120 --check
 ```
 
@@ -113,13 +114,16 @@ PYTORCH_ENABLE_MPS_FALLBACK=0 mujoco-metal doctor --gpu
 ```
 
 The filename follows `metal/pyproject.toml`; update it when changing versions.
-The published 0.4.0 wheel was installed in a clean Python 3.12 environment on the M1 Max
+Current `main` wheels built from `./metal` bundle all 64 Metal shader resources,
+pinned inventories, runtime ownership receipts and demo scripts/XML/guides, and
+have been qualified in an isolated `/tmp` Python 3.12 installation with the
+source checkout excluded (`doctor`, `doctor --gpu`, `coverage`, `preflight
+--inventory`, `demo --list`, and native Metal `haptic_calligraphy` and
+`humanoid_workcell` checks). Earlier, the published 0.4.0 PyPI wheel was
+installed in a clean Python 3.12 environment on the M1 Max
 and passed the GPU doctor check plus all 257 package tests with native GPU
-execution enabled and MPS fallback disabled. The installed module path was
-checked to exclude the source checkout. All 39 packaged Python/shader files
-matched the tested installation. The wheel includes all 15 shader resources. Building
-or pushing source does not publish a release. Those installed-wheel results
-describe the published release, not a new wheel built from current main.
+execution enabled and MPS fallback disabled (15 shader resources in that earlier
+release). Building or pushing source does not publish a PyPI release.
 
 ## PyPI release
 

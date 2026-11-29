@@ -5,6 +5,7 @@ simulations with CPU MuJoCo reference checks; the clips are not benchmarks.
 
 | Demo | What to watch | Native capability |
 |---|---|---|
+| **[Humanoid workcell showcase](humanoid_workcell.md)** | **Articulated humanoid manipulates an SDF gear on an inspection bench under an overhead `16 × 12` depth camera and deformable umbilical cable** | **Flagship all-milestone (`005`–`020`) showcase: `nv = 63` CSR + component mass, SDF/mesh/hfield/elliptic `Newton`, `mujoco.pid` + `filterexact` + `touch_grid`, sleep/wake, 1D `flexcomp`, split-step `mj_step1`/`mj_step2` + `mj_inverse`/`mj_rnePostConstraint`, `3.78e-5` max `qpos` error, bitwise replay** |
 | [Spacecraft approach](space_docking.md) | Three craft chase moving markers with different damping | Applied generalized forces and Euler damping |
 | [Spring flower](kinetic_sculpture.md) | Four petals fold and respond to a breeze | Springs, damping, gravity compensation and Cartesian forces |
 | [Tumbling toys](tumbling_toys.md) | Colorful asymmetric objects spin around three different axes | Quaternion-aware RK4 |

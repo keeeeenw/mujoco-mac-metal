@@ -3107,10 +3107,10 @@ class MetalSimulation:
                     presolve_tendon_J = self._component_tendon_jacobian(zero_qvel, presolve_poses)
                     all_awake = self._smooth._workspace['all_awake_lists']
                     presolve_dynamics = self._smooth.run_position_device(qpos, poses=presolve_poses, awake_lists=all_awake, tendon_J=presolve_tendon_J)
-                    velocity_inputs = self._smooth._run_velocity_bias(state._qvel, all_awake, cdof=presolve_dynamics['cdof'], local_inertia=self._smooth._workspace['local_inertia'])
-                    presolve_poses, candidate_token = self._prepare_sleep_schedule(qpos, state._qvel, mocap_pos=mocap_pos, mocap_quat=mocap_quat, poses=presolve_poses, cvel=velocity_inputs['cvel'], cdof=presolve_dynamics['cdof'], root_com=presolve_dynamics['root_com'], return_candidate_token=True, pose_mismatch_checked=True, pose_status=presolve_dynamics.get('pose_status'))
+                    velocity_inputs = self._smooth._run_velocity_bias(zero_qvel, all_awake, cdof=presolve_dynamics['cdof'], local_inertia=self._smooth._workspace['local_inertia'])
+                    presolve_poses, candidate_token = self._prepare_sleep_schedule(qpos, state._qvel, mocap_pos=mocap_pos, mocap_quat=mocap_quat, poses=presolve_poses, cvel=velocity_inputs['cvel'], cdof=presolve_dynamics['cdof'], root_com=presolve_dynamics['root_com'], return_candidate_token=True, pose_mismatch_checked=True, pose_status=presolve_dynamics.get('pose_status'), candidate_qvel=zero_qvel)
                 elif scheduler is not None:
-                    presolve_poses, candidate_token = self._prepare_sleep_schedule(qpos, state._qvel, mocap_pos=mocap_pos, mocap_quat=mocap_quat, return_candidate_token=True)
+                    presolve_poses, candidate_token = self._prepare_sleep_schedule(qpos, state._qvel, mocap_pos=mocap_pos, mocap_quat=mocap_quat, return_candidate_token=True, candidate_qvel=zero_qvel)
                 awake_lists = scheduler.awake_lists() if scheduler is not None else None
                 if self._component_mass_enabled and awake_lists is None:
                     awake_lists = self._smooth._workspace['all_awake_lists']
@@ -4723,7 +4723,7 @@ class MetalSimulation:
         scheduler.wake_before_solve(qvel, qfrc_applied=self._applied_force, xfrc_applied=self._body_wrench, active_worlds=active_worlds.contiguous(), pose_mismatch=self._smooth._fk.pose_mismatch())
         return self._smooth._fk.run_device(qpos, mocap_pos, mocap_quat, tree_awake=scheduler.tree_awake)
 
-    def _prepare_sleep_schedule(self, qpos, qvel, *, mocap_pos=None, mocap_quat=None, poses=None, cvel=None, cdof=None, root_com=None, pose_status=None, return_candidate_token=False, pose_mismatch_checked=False):
+    def _prepare_sleep_schedule(self, qpos, qvel, *, mocap_pos=None, mocap_quat=None, poses=None, cvel=None, cdof=None, root_com=None, pose_status=None, return_candidate_token=False, pose_mismatch_checked=False, candidate_qvel=None):
         """Run the current-position wake pass before force and solver assembly.
 
     Pinned MuJoCo performs kinematics, collision, and equality wake checks
@@ -4746,6 +4746,7 @@ class MetalSimulation:
         elif not pose_mismatch_checked:
             raise ValueError('sleep scheduling with supplied poses requires a prior retained-pose probe')
         cc = getattr(self, '_coupled_constraints', None)
+        cand_qvel = qvel if candidate_qvel is None else candidate_qvel
         needs_flex_links = bool(self._flex is not None and cc is not None and (int(cc.descriptor.n_flex_contact_rows) > 0))
         if needs_flex_links and (cvel is None or cdof is None or 'root_com' not in poses):
             zero_qvel = self._smooth._workspace['qvel'][:self.batch_size * self._mjmodel.nv].view(self.batch_size, self._mjmodel.nv)
@@ -4753,7 +4754,7 @@ class MetalSimulation:
             tendon_J = self._component_tendon_jacobian(zero_qvel, poses)
             all_awake = self._smooth._workspace['all_awake_lists']
             prepass = self._smooth.run_position_device(qpos, poses=poses, awake_lists=all_awake, tendon_J=tendon_J)
-            velocity_inputs = self._smooth._run_velocity_bias(qvel, all_awake, cdof=prepass['cdof'], local_inertia=self._smooth._workspace['local_inertia'])
+            velocity_inputs = self._smooth._run_velocity_bias(cand_qvel, all_awake, cdof=prepass['cdof'], local_inertia=self._smooth._workspace['local_inertia'])
             cvel, cdof = (velocity_inputs['cvel'], prepass['cdof'])
             root_com = prepass['root_com']
             if pose_status is None:
@@ -4769,7 +4770,7 @@ class MetalSimulation:
                 candidate_poses = dict(poses)
                 candidate_poses['cdof'] = cdof
                 candidate_poses['root_com'] = root_com
-            candidate_token = cc.generate_candidates(candidate_poses, qvel, getattr(state, '_eq_active', None), flex=flex, cvel=cvel, cdof=cdof)
+            candidate_token = cc.generate_candidates(candidate_poses, cand_qvel, getattr(state, '_eq_active', None), flex=flex, cvel=cvel, cdof=cdof)
             links = cc._workspace.get('active_tree_links')
             overflow = cc._workspace.get('active_tree_link_overflow')
             slot_map = cc._workspace.get('slot_maps')

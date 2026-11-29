@@ -1,0 +1,367 @@
+<!-- Copyright 2026 The MuJoCo Metal contributors
+     Adapted in part from model/humanoid/humanoid.xml (Copyright 2021 DeepMind
+     Technologies Limited), licensed under the Apache License, Version 2.0.
+-->
+<mujoco model="humanoid_workcell">
+  <compiler angle="degree"/>
+
+  <option timestep="0.002" integrator="Euler" solver="Newton" cone="elliptic"
+          iterations="30" ls_iterations="15" tolerance="1e-8"
+          jacobian="auto" density="1.2" viscosity="0.00002"
+          sdf_iterations="2" sdf_initpoints="1" sleep_tolerance="0.03">
+    <flag sleep="enable" energy="enable" fwdinv="enable"/>
+  </option>
+
+  <visual>
+    <map force="0.1" zfar="20"/>
+    <rgba haze="0.12 0.18 0.26 1"/>
+    <global offwidth="1280" offheight="720" elevation="-22" azimuth="138"/>
+  </visual>
+
+  <statistic center="0.28 0 0.88" extent="1.8"/>
+
+  <extension>
+    <plugin plugin="mujoco.pid">
+      <instance name="clamp_pid">
+        <config key="kp" value="35"/>
+        <config key="ki" value="6"/>
+        <config key="kd" value="3.5"/>
+        <config key="imax" value="0.4"/>
+        <config key="slewmax" value="8"/>
+      </instance>
+    </plugin>
+    <plugin plugin="mujoco.sdf.gear">
+      <instance name="work_gear">
+        <config key="alpha" value="0.10"/>
+        <config key="diameter" value="0.15"/>
+        <config key="teeth" value="12"/>
+        <config key="thickness" value="0.048"/>
+        <config key="innerdiameter" value="0.036"/>
+      </instance>
+    </plugin>
+    <plugin plugin="mujoco.sensor.touch_grid"/>
+  </extension>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.22 0.34 0.48" rgb2="0.05 0.08 0.12" width="64" height="512"/>
+    <texture name="body_tex" type="cube" builtin="flat" mark="cross" width="128" height="128"
+             rgb1="0.82 0.62 0.42" rgb2="0.82 0.62 0.42" markrgb="0.95 0.95 0.95"/>
+    <material name="body_mat" texture="body_tex" texuniform="true" rgba="0.82 0.62 0.42 1"/>
+    <texture name="floor_tex" type="2d" builtin="checker" width="256" height="256"
+             rgb1="0.12 0.16 0.22" rgb2="0.19 0.25 0.33"/>
+    <material name="floor_mat" texture="floor_tex" texrepeat="6 6" texuniform="true" reflectance="0.12"/>
+    <material name="bench_mat" rgba="0.24 0.30 0.38 1" specular="0.35" shininess="0.4"/>
+    <material name="gear_mat" rgba="0.92 0.64 0.16 1" specular="0.6" shininess="0.6"/>
+    <material name="clamp_mat" rgba="0.20 0.72 0.78 1" specular="0.45"/>
+
+    <mesh name="gear_mesh"><plugin instance="work_gear"/></mesh>
+    <mesh name="guide_wedge"
+          vertex="-0.08 -0.03  0.00   0.08 -0.03  0.00   0.08  0.03  0.00  -0.08  0.03  0.00
+                  -0.06 -0.015 0.035  0.06 -0.015 0.035  0.06  0.015 0.035 -0.06  0.015 0.035"/>
+    <hfield name="pad_relief" nrow="6" ncol="6" size="0.18 0.18 0.014 0.015"
+            elevation="0.2 0.3 0.3 0.3 0.3 0.2
+                       0.3 0.1 0.0 0.0 0.1 0.3
+                       0.3 0.0 0.0 0.0 0.0 0.3
+                       0.3 0.0 0.0 0.0 0.0 0.3
+                       0.3 0.1 0.0 0.0 0.1 0.3
+                       0.2 0.3 0.3 0.3 0.3 0.2"/>
+  </asset>
+
+  <default>
+    <motor ctrlrange="-1 1" ctrllimited="true"/>
+    <default class="humanoid">
+      <geom type="capsule" condim="3" friction="0.8 0.01 0.002" material="body_mat"
+            contype="0" conaffinity="0" solimp="0.9 0.99 0.003" solref="0.015 1"/>
+      <joint type="hinge" damping="1.2" stiffness="4" armature="0.015"
+             limited="true" solimplimit="0 0.99 0.01"/>
+      <default class="joint_big">
+        <joint damping="6" stiffness="18"/>
+        <default class="hip_x"><joint range="-30 10"/></default>
+        <default class="hip_z"><joint range="-60 35"/></default>
+        <default class="hip_y"><joint axis="0 1 0" range="-150 20"/></default>
+        <default class="joint_big_stiff"><joint stiffness="30"/></default>
+      </default>
+      <default class="knee">
+        <joint pos="0 0 0.02" axis="0 -1 0" range="-160 2" damping="4" stiffness="12"/>
+      </default>
+      <default class="ankle">
+        <joint range="-50 50" damping="3"/>
+        <default class="ankle_y"><joint pos="0 0 0.08" axis="0 1 0" stiffness="14"/></default>
+        <default class="ankle_x"><joint pos="0 0 0.04" stiffness="8"/></default>
+      </default>
+      <default class="shoulder"><joint range="-85 75" damping="1.5" stiffness="2"/></default>
+      <default class="elbow"><joint range="-100 60" damping="1.0" stiffness="0"/></default>
+    </default>
+  </default>
+
+  <worldbody>
+    <light name="key_light" directional="true" pos="-0.6 -1.8 3.2" dir="0.2 0.5 -1"
+           diffuse="0.85 0.85 0.85" specular="0.3 0.3 0.3"/>
+    <light name="fill_light" pos="0.8 1.4 2.4" diffuse="0.45 0.50 0.58" specular="0.15 0.15 0.15"/>
+
+    <geom name="floor" type="plane" size="4 4 0.05" material="floor_mat" condim="3"
+          contype="1" conaffinity="1"/>
+
+    <!-- Workcell inspection bench, gantry, convex guide wedge, and relief hfield -->
+    <body name="workbench" pos="0.46 0 0">
+      <geom name="bench_top" type="box" pos="0 0 1.22" size="0.26 0.42 0.03"
+            material="bench_mat" condim="3" contype="0" conaffinity="0" friction="0.45 0.01 0.002"/>
+      <geom name="gear_anvil" type="sphere" pos="-0.05 -0.14 1.01" size="0.24"
+            material="bench_mat" condim="3" contype="2" conaffinity="2" friction="0.45 0.01 0.002"/>
+      <geom name="bench_leg_fl" type="cylinder" pos="-0.20 -0.36 0.60" size="0.028 0.60"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="bench_leg_fr" type="cylinder" pos="-0.20  0.36 0.60" size="0.028 0.60"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="bench_leg_bl" type="cylinder" pos=" 0.20 -0.36 0.60" size="0.028 0.60"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="bench_leg_br" type="cylinder" pos=" 0.20  0.36 0.60" size="0.028 0.60"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="guide_rail" type="mesh" mesh="guide_wedge" pos="-0.03 -0.04 1.25"
+            rgba="0.38 0.48 0.58 1" contype="8" conaffinity="8"/>
+      <geom name="inspection_pad" type="hfield" hfield="pad_relief" pos="0.04 -0.25 1.25"
+            rgba="0.28 0.38 0.44 1" condim="1" contype="4" conaffinity="4"/>
+      <geom name="gantry_post" type="box" pos="0.22 0.38 1.62" size="0.025 0.025 0.38"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="gantry_beam" type="box" pos="0.06 0.19 2.00" size="0.18 0.22 0.022"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <site name="pulley_anchor" pos="0.16 0.28 1.97" size="0.014"/>
+      <site name="waist_harness_post" pos="-0.46 0.0 1.02" size="0.018"/>
+      <!-- Harness support post behind humanoid -->
+      <geom name="harness_column" type="cylinder" pos="-0.58 0.0 0.52" size="0.032 0.52"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="harness_boom" type="capsule" fromto="-0.58 0 1.02 -0.14 0 1.02" size="0.02"
+            material="bench_mat" contype="0" conaffinity="0"/>
+
+      <!-- PID-driven precision clamp carriage (slide joint + spatial tendon site) -->
+      <body name="clamp_carriage" pos="-0.04 0.06 1.285" sleep="never">
+        <joint name="clamp_slide" type="slide" axis="0 -1 0" limited="true"
+               range="-0.18 0.18" damping="2.5" frictionloss="0.04"/>
+        <geom name="clamp_jaw" type="box" size="0.045 0.022 0.032" mass="0.25"
+              material="clamp_mat" condim="3" contype="8" conaffinity="8"/>
+        <geom name="clamp_bumper" type="sphere" pos="0 -0.028 0" size="0.020" mass="0.10"
+              material="clamp_mat" condim="3" contype="8" conaffinity="8"/>
+        <site name="clamp_tip" pos="-0.045 -0.022 0" size="0.01"/>
+        <site name="clamp_cable_eye" pos="0.02 0.01 0.03" size="0.01"/>
+      </body>
+
+      <!-- Gravity-compensated overhead inspection gimbal (ball joint + optical depth camera) -->
+      <body name="sensor_gimbal" pos="-0.02 -0.10 1.94" gravcomp="1" sleep="never">
+        <joint name="gimbal_ball" type="ball" damping="1.8" stiffness="6.0" limited="true" range="0 25"/>
+        <geom name="gimbal_housing" type="ellipsoid" size="0.055 0.042 0.035" mass="0.25"
+              rgba="0.22 0.68 0.74 1" contype="0" conaffinity="0"/>
+        <camera name="workcell_depth_cam" pos="0 0 -0.04" resolution="16 12" fovy="46"/>
+      </body>
+    </body>
+
+    <!-- Mocap reference target beacon -->
+    <body name="target_beacon" mocap="true" pos="0.41 -0.15 1.32">
+      <geom name="beacon_marker" type="sphere" size="0.022" rgba="1.0 0.30 0.48 0.75"
+            contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- Bundled mujoco.sdf.gear workpiece manipulated on the bench -->
+    <body name="gear_workpiece" pos="0.41 -0.14 1.285" sleep="never">
+      <freejoint name="gear_free"/>
+      <geom name="gear_sdf" type="sdf" mesh="gear_mesh" mass="0.28" group="3"
+            material="gear_mat" condim="3" contype="2" conaffinity="2"
+            friction="0.42 0.01 0.002"><plugin instance="work_gear"/></geom>
+      <site name="gear_center" pos="0 0 0" size="0.012"/>
+    </body>
+
+    <!-- Relief-pad calibration probe contacting the heightfield -->
+    <body name="pad_probe" pos="0.50 -0.25 1.275" sleep="never">
+      <joint name="pad_vert" type="slide" axis="0 0 1" damping="2.5" limited="true" range="-0.06 0.08"/>
+      <geom name="pad_sphere" type="sphere" size="0.024" mass="0.15"
+            rgba="0.88 0.48 0.86 1" condim="1" contype="4" conaffinity="4"/>
+    </body>
+
+    <!-- Spare inspection actuator carriage: sleeps after 11 steps, woken mid-episode -->
+    <body name="spare_roller" pos="0.58 -0.34 1.305" sleep="allowed">
+      <joint name="spare_slide" type="slide" axis="1 0 0" damping="0.8"
+             limited="true" range="-0.12 0.12"/>
+      <geom name="spare_sphere" type="sphere" size="0.030" mass="0.20"
+            rgba="0.35 0.86 0.52 1" contype="0" conaffinity="0"/>
+      <site name="spare_site" pos="0 0 0" size="0.01"/>
+    </body>
+
+    <!-- Overhead deformable umbilical cable (Milestone 018 MetalFlex 1D cable) -->
+    <flexcomp name="power_umbilical" type="grid" count="9 1 1" spacing="0.05 0.05 0.05"
+              pos="-0.26 0.16 1.58" dim="1" radius="0.012" mass="0.24" rgba="0.95 0.42 0.22 1">
+      <contact contype="0" conaffinity="0"/>
+      <edge stiffness="45" damping="1.8"/>
+      <pin id="0"/>
+    </flexcomp>
+
+    <!-- Full articulated humanoid adapted from model/humanoid/humanoid.xml -->
+    <body name="torso" pos="0 0 1.278" childclass="humanoid" sleep="never">
+      <freejoint name="root"/>
+      <geom name="torso_geom" fromto="0 -0.07 0 0 0.07 0" size="0.07"/>
+      <geom name="waist_upper" fromto="-0.01 -0.06 -0.12 -0.01 0.06 -0.12" size="0.06"/>
+      <site name="torso_imu" pos="0 0 0.04" size="0.015"/>
+      <site name="torso_harness" pos="-0.08 0 -0.26" size="0.015"/>
+
+      <body name="head" pos="0 0 0.19">
+        <geom name="head_geom" type="sphere" size="0.09"/>
+      </body>
+
+      <body name="waist_lower" pos="-0.01 0 -0.26">
+        <geom name="waist_lower_geom" fromto="0 -0.06 0 0 0.06 0" size="0.06"/>
+        <joint name="abdomen_z" pos="0 0 0.065" axis="0 0 1" range="-45 45" class="joint_big_stiff"/>
+        <joint name="abdomen_y" pos="0 0 0.065" axis="0 1 0" range="-75 30" class="joint_big"/>
+        <body name="pelvis" pos="0 0 -0.165">
+          <joint name="abdomen_x" pos="0 0 0.1" axis="1 0 0" range="-35 35" class="joint_big"/>
+          <geom name="butt" fromto="-0.02 -0.07 0 -0.02 0.07 0" size="0.09"/>
+
+          <body name="thigh_right" pos="0 -0.1 -0.04">
+            <joint name="hip_x_right" axis="1 0 0" class="hip_x"/>
+            <joint name="hip_z_right" axis="0 0 1" class="hip_z"/>
+            <joint name="hip_y_right" class="hip_y"/>
+            <geom name="thigh_right_geom" fromto="0 0 0 0 0.01 -0.34" size="0.06"/>
+            <body name="shin_right" pos="0 0.01 -0.4">
+              <joint name="knee_right" class="knee"/>
+              <geom name="shin_right_geom" fromto="0 0 0 0 0 -0.3" size="0.049"/>
+              <body name="foot_right" pos="0 0 -0.39">
+                <joint name="ankle_y_right" class="ankle_y"/>
+                <joint name="ankle_x_right" class="ankle_x" axis="1 0 0.5"/>
+                <geom name="foot1_right" fromto="-0.07 -0.01 0 0.14 -0.03 0" size="0.027" contype="1" conaffinity="1"/>
+                <geom name="foot2_right" fromto="-0.07  0.01 0 0.14  0.03 0" size="0.027" contype="1" conaffinity="1"/>
+              </body>
+            </body>
+          </body>
+
+          <body name="thigh_left" pos="0 0.1 -0.04">
+            <joint name="hip_x_left" axis="-1 0 0" class="hip_x"/>
+            <joint name="hip_z_left" axis="0 0 -1" class="hip_z"/>
+            <joint name="hip_y_left" class="hip_y"/>
+            <geom name="thigh_left_geom" fromto="0 0 0 0 -0.01 -0.34" size="0.06"/>
+            <body name="shin_left" pos="0 -0.01 -0.4">
+              <joint name="knee_left" class="knee"/>
+              <geom name="shin_left_geom" fromto="0 0 0 0 0 -0.3" size="0.049"/>
+              <body name="foot_left" pos="0 0 -0.39">
+                <joint name="ankle_y_left" class="ankle_y"/>
+                <joint name="ankle_x_left" class="ankle_x" axis="-1 0 -0.5"/>
+                <geom name="foot1_left" fromto="-0.07 -0.01 0 0.14 -0.03 0" size="0.027" contype="1" conaffinity="1"/>
+                <geom name="foot2_left" fromto="-0.07  0.01 0 0.14  0.03 0" size="0.027" contype="1" conaffinity="1"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+
+      <body name="upper_arm_right" pos="0 -0.17 0.06">
+        <joint name="shoulder1_right" axis="2 1 1" class="shoulder"/>
+        <joint name="shoulder2_right" axis="0 -1 1" class="shoulder"/>
+        <geom name="upper_arm_right_geom" fromto="0 0 0 0.16 -0.16 -0.16" size="0.04"/>
+        <body name="lower_arm_right" pos="0.18 -0.18 -0.18">
+          <joint name="elbow_right" axis="0 -1 1" class="elbow"/>
+          <geom name="lower_arm_right_geom" fromto="0.01 0.01 0.01 0.17 0.17 0.17" size="0.031"/>
+          <body name="hand_right" pos="0.18 0.18 0.18">
+            <geom name="hand_right_geom" type="sphere" size="0.042" contype="2" conaffinity="2"/>
+            <site name="right_wrist_wrench" pos="0 0 0" size="0.012"/>
+            <site name="right_palm_touch" pos="0.02 0 -0.01" size="0.035 0.035 0.035"/>
+          </body>
+        </body>
+      </body>
+
+      <body name="upper_arm_left" pos="0 0.17 0.06">
+        <joint name="shoulder1_left" axis="-2 1 -1" class="shoulder"/>
+        <joint name="shoulder2_left" axis="0 -1 -1" class="shoulder"/>
+        <geom name="upper_arm_left_geom" fromto="0 0 0 0.16 0.16 -0.16" size="0.04"/>
+        <body name="lower_arm_left" pos="0.18 0.18 -0.18">
+          <joint name="elbow_left" axis="0 -1 -1" class="elbow"/>
+          <geom name="lower_arm_left_geom" fromto="0.01 -0.01 0.01 0.17 -0.17 0.17" size="0.031"/>
+          <body name="hand_left" pos="0.18 -0.18 0.18">
+            <geom name="hand_left_geom" type="sphere" size="0.04" contype="0" conaffinity="0"/>
+            <site name="left_hand_site" pos="0 0 0" size="0.012"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <contact>
+    <exclude body1="waist_lower" body2="thigh_right"/>
+    <exclude body1="waist_lower" body2="thigh_left"/>
+  </contact>
+
+  <equality>
+    <connect name="torso_stabilizer" body1="workbench" body2="torso"
+             anchor="-0.54 0 1.02" solref="0.02 1.0" solimp="0.92 0.99 0.002"/>
+  </equality>
+
+  <tendon>
+    <fixed name="hamstring_right" stiffness="8" damping="1.2">
+      <joint joint="hip_y_right" coef="0.5"/>
+      <joint joint="knee_right" coef="-0.5"/>
+    </fixed>
+    <fixed name="hamstring_left" stiffness="8" damping="1.2">
+      <joint joint="hip_y_left" coef="0.5"/>
+      <joint joint="knee_left" coef="-0.5"/>
+    </fixed>
+    <spatial name="clamp_return_tendon" stiffness="12.0" damping="1.5" springlength="0.88">
+      <site site="pulley_anchor"/>
+      <site site="clamp_cable_eye"/>
+    </spatial>
+  </tendon>
+
+  <actuator>
+    <!-- Stateful filterexact servos on the humanoid's manipulation arm -->
+    <general name="r_shoulder1_servo" joint="shoulder1_right" dyntype="filterexact"
+             gaintype="fixed" biastype="affine" dynprm="0.04" gainprm="38" biasprm="0 -38 -4"
+             ctrlrange="-1.4 1.2" ctrllimited="true"/>
+    <general name="r_shoulder2_servo" joint="shoulder2_right" dyntype="filterexact"
+             gaintype="fixed" biastype="affine" dynprm="0.04" gainprm="38" biasprm="0 -38 -4"
+             ctrlrange="-1.4 1.2" ctrllimited="true"/>
+    <general name="r_elbow_servo" joint="elbow_right" dyntype="filterexact"
+             gaintype="fixed" biastype="affine" dynprm="0.04" gainprm="32" biasprm="0 -32 -3"
+             ctrlrange="-1.6 1.0" ctrllimited="true"/>
+    <general name="l_shoulder1_servo" joint="shoulder1_left" dyntype="filterexact"
+             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="30" biasprm="0 -30 -3"
+             ctrlrange="-1.2 1.2" ctrllimited="true"/>
+    <general name="l_elbow_servo" joint="elbow_left" dyntype="filterexact"
+             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="28" biasprm="0 -28 -3"
+             ctrlrange="-1.5 1.0" ctrllimited="true"/>
+
+    <!-- Posture motors on trunk and legs -->
+    <motor name="abdomen_z" gear="35" joint="abdomen_z"/>
+    <motor name="abdomen_y" gear="45" joint="abdomen_y"/>
+    <motor name="abdomen_x" gear="35" joint="abdomen_x"/>
+    <motor name="hip_y_right" gear="80" joint="hip_y_right"/>
+    <motor name="knee_right" gear="60" joint="knee_right"/>
+    <motor name="ankle_y_right" gear="25" joint="ankle_y_right"/>
+    <motor name="hip_y_left" gear="80" joint="hip_y_left"/>
+    <motor name="knee_left" gear="60" joint="knee_left"/>
+    <motor name="ankle_y_left" gear="25" joint="ankle_y_left"/>
+
+    <!-- Bundled mujoco.pid actuator driving the precision clamp carriage -->
+    <plugin name="clamp_pid_drive" joint="clamp_slide" plugin="mujoco.pid"
+            instance="clamp_pid" actdim="2" ctrlrange="-0.18 0.14" ctrllimited="true"/>
+  </actuator>
+
+  <sensor>
+    <!-- POS stage sensors -->
+    <framepos name="torso_pos" objtype="site" objname="torso_imu"/>
+    <framepos name="gear_pos" objtype="site" objname="gear_center"/>
+    <tendonpos name="clamp_cable_len" tendon="clamp_return_tendon"/>
+    <jointpos name="spare_pos" joint="spare_slide"/>
+    <!-- Optical depth camera sensor (16 x 12 = 192 rays) -->
+    <rangefinder name="workcell_depth" camera="workcell_depth_cam" data="depth"/>
+
+    <!-- VEL stage sensors -->
+    <framelinvel name="torso_linvel" objtype="site" objname="torso_imu"/>
+    <gyro name="torso_gyro" site="torso_imu"/>
+    <jointvel name="spare_vel" joint="spare_slide"/>
+
+    <!-- ACC / post-constraint tactile & wrench sensors -->
+    <accelerometer name="torso_accel" site="torso_imu"/>
+    <force name="wrist_force" site="right_wrist_wrench"/>
+    <torque name="wrist_torque" site="right_wrist_wrench"/>
+    <plugin name="palm_touch_grid" plugin="mujoco.sensor.touch_grid"
+            objtype="site" objname="right_palm_touch">
+      <config key="nchannel" value="3"/>
+      <config key="size" value="3 3"/>
+      <config key="fov" value="120 75"/>
+      <config key="gamma" value="0.25"/>
+    </plugin>
+  </sensor>
+</mujoco>

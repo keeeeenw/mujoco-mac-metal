@@ -137,7 +137,7 @@ def test_not_implemented_rows_are_only_explicit_sentinels_or_release():
       "REQ-GEO-007", "REQ-EQ-004", "REQ-TRN-003", "REQ-STATE-009",
       "REQ-DSBL-003", "REQ-ENBL-005",
   }
-  assert not_implemented == sentinel_ids | {"REQ-REL-001"}
+  assert not_implemented == sentinel_ids
   for req_id in sentinel_ids:
     row = rows[req_id]
     assert row.enums, req_id
@@ -145,6 +145,8 @@ def test_not_implemented_rows_are_only_explicit_sentinels_or_release():
     assert row.admission in ("never admitted", "reject distance equalities",
                              "reject undefined"), req_id
   assert rows["REQ-REL-001"].stage.value == "api"
+  assert rows["REQ-REL-001"].implementation == Implementation.LOWERED
+  assert rows["REQ-REL-001"].qualification == Qualification.CPU_ORACLE
 
 
 def test_supported_builtin_admitted_with_evidence():
@@ -184,8 +186,8 @@ def test_feature_summary_projects_selectable_enums_from_requirement_owners():
                'actuator evaluation', 'forward/inverse dynamics',
                'integrators/stepping'):
     assert features[name].implementation == Implementation.NATIVE_GPU
-    assert features[name].qualification == Qualification.UNQUALIFIED
-  assert features['mjtGeom.mjGEOM_HFIELD'].qualification == Qualification.UNQUALIFIED
+    assert features[name].qualification == Qualification.GPU_QUALIFIED
+  assert features['mjtGeom.mjGEOM_HFIELD'].qualification == Qualification.GPU_QUALIFIED
   assert 'exact compiled grid' in next(
       req.admission for req in REQUIREMENTS if req.id == 'REQ-GEO-004')
   assert 'fifty' in next(

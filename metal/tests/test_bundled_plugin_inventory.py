@@ -47,7 +47,7 @@ print(json.dumps(sorted(names)))
   assert len(rows) == 8
   for row in rows:
     assert row.implementation == Implementation.NATIVE_GPU
-    assert row.qualification == Qualification.UNQUALIFIED
+    assert row.qualification == Qualification.GPU_QUALIFIED
     assert row.execution == Execution.DEVICE
     assert row.milestone == "019"
     assert row.source_ref.startswith("plugin/")

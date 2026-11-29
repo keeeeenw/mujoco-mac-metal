@@ -198,54 +198,70 @@ inline float3x3 ak_quat2mat(float4 q) {
     2*(x*z+y*w),   2*(y*z-x*w),   1-2*(x*x+y*y));
 }
 
-// Translational point Jacobian Jp (3x32) + angular Jacobian Jr (3x32).
-inline void ak_point_jac(float3 point, int body,
+// Translational and angular point Jacobian column for one target DOF (0 <= d < nv).
+inline void ak_point_jac_dof(float3 point, int body, int target_dof,
     device const float* body_pos, device const float* body_quat,
     device const float* anchors, device const float* axes,
     device const int* body_parentid, device const int* body_jntadr,
     device const int* body_jntnum, device const int* jnt_type,
     device const int* jnt_dofadr,
     int nbody, int njnt, int nv, int bo, int jo,
-    thread float* Jp, thread float* Jr) {
-  for (int i=0;i<3*32;++i) { Jp[i]=0.0f; Jr[i]=0.0f; }
-  if (nv==0) return;
-  int b=body;
-  while (b>0 && b<nbody) {
-    int ja=body_jntadr[b], jn=body_jntnum[b];
-    for (int jj=0;jj<jn;++jj) {
-      int j=ja+jj;
-      if (j<0||j>=njnt) continue;
-      int da=jnt_dofadr[j], typ=jnt_type[j];
-      int nd = typ==0?6:(typ==1?3:1);
-      for (int q=0;q<nd;++q) {
-        int dof=da+q;
-        if (dof<0||dof>=nv) continue;
-        float3 col=float3(0.0f), ang=float3(0.0f);
-        if (typ==2) {
-          col=float3(axes[(jo+j)*3],axes[(jo+j)*3+1],axes[(jo+j)*3+2]);
-        } else if (typ==3) {
-          float3 ax=float3(axes[(jo+j)*3],axes[(jo+j)*3+1],axes[(jo+j)*3+2]);
-          float3 an=float3(anchors[(jo+j)*3],anchors[(jo+j)*3+1],anchors[(jo+j)*3+2]);
-          col=cross(ax,point-an); ang=ax;
-        } else {
-          if (typ==0 && q<3) { col=float3(q==0,q==1,q==2); }
-          else {
-            int qr = typ==0?q-3:q;
-            float4 bq=float4(body_quat[(bo+b)*4],body_quat[(bo+b)*4+1],body_quat[(bo+b)*4+2],body_quat[(bo+b)*4+3]);
-            float3 ax=ak_qrot(bq,float3(qr==0,qr==1,qr==2));
-            ang=ax;
-            float3 piv = typ==0
-              ? float3(body_pos[(bo+b)*3],body_pos[(bo+b)*3+1],body_pos[(bo+b)*3+2])
-              : float3(anchors[(jo+j)*3],anchors[(jo+j)*3+1],anchors[(jo+j)*3+2]);
-            col=cross(ax,point-piv);
+    thread float3* out_jp, thread float3* out_jr) {
+  float3 jp = float3(0.0f), jr = float3(0.0f);
+  if (nv > 0 && target_dof >= 0 && target_dof < nv) {
+    int b = body;
+    int guard = 0;
+    while (b > 0 && b < nbody && guard <= nbody) {
+      int ja = body_jntadr[b], jn = body_jntnum[b];
+      for (int jj = 0; jj < jn; ++jj) {
+        int j = ja + jj;
+        if (j < 0 || j >= njnt) continue;
+        int da = jnt_dofadr[j], typ = jnt_type[j];
+        int nd = typ == 0 ? 6 : (typ == 1 ? 3 : 1);
+        if (target_dof >= da && target_dof < da + nd) {
+          int q = target_dof - da;
+          float3 col = float3(0.0f), ang = float3(0.0f);
+          if (typ == 2) {
+            col = float3(axes[(jo+j)*3], axes[(jo+j)*3+1], axes[(jo+j)*3+2]);
+          } else if (typ == 3) {
+            float3 ax = float3(axes[(jo+j)*3], axes[(jo+j)*3+1], axes[(jo+j)*3+2]);
+            float3 an = float3(anchors[(jo+j)*3], anchors[(jo+j)*3+1], anchors[(jo+j)*3+2]);
+            col = cross(ax, point - an); ang = ax;
+          } else {
+            if (typ == 0 && q < 3) { col = float3(q==0, q==1, q==2); }
+            else {
+              int qr = typ == 0 ? q - 3 : q;
+              float4 bq = float4(body_quat[(bo+b)*4], body_quat[(bo+b)*4+1], body_quat[(bo+b)*4+2], body_quat[(bo+b)*4+3]);
+              float3 ax = ak_qrot(bq, float3(qr==0, qr==1, qr==2));
+              ang = ax;
+              float3 piv = typ == 0
+                ? float3(body_pos[(bo+b)*3], body_pos[(bo+b)*3+1], body_pos[(bo+b)*3+2])
+                : float3(anchors[(jo+j)*3], anchors[(jo+j)*3+1], anchors[(jo+j)*3+2]);
+              col = cross(ax, point - piv);
+            }
           }
+          jp += col;
+          jr += ang;
         }
-        Jp[0*32+dof]+=col.x; Jp[1*32+dof]+=col.y; Jp[2*32+dof]+=col.z;
-        Jr[0*32+dof]+=ang.x; Jr[1*32+dof]+=ang.y; Jr[2*32+dof]+=ang.z;
       }
+      b = body_parentid[b];
+      guard++;
     }
-    b=body_parentid[b];
   }
+  *out_jp = jp;
+  *out_jr = jr;
+}
+
+inline bool ak_is_common_ancestor_dof(
+    int d, int common, int nv, device const int* dof_parentid) {
+  int da = common;
+  int guard = 0;
+  while (da >= 0 && da < nv && guard <= nv) {
+    if (da == d) return true;
+    da = dof_parentid[da];
+    guard++;
+  }
+  return false;
 }
 
 kernel void general_actuator_kinematics(
@@ -286,10 +302,11 @@ kernel void general_actuator_kinematics(
   uint qbase=uint(world)*uint(max(nq,1)), vbase=uint(world)*uint(max(nv,1));
   uint ubase=uint(world)*uint(max(nu,1));
   int bo=world*nbody, jo=world*max(njnt,1), so=world*max(nsite,1);
+  int mstride = max(nv, 1);
   for (int a=0;a<nu;++a) {
     float len=0.0f;
-    float mom[32];
-    for (int d=0;d<32;++d) mom[d]=0.0f;
+    device float* mom = out_moment + (ubase + uint(a)) * uint(mstride);
+    for (int d=0;d<mstride;++d) mom[d]=0.0f;
     int t=trntype[a];
     int id0=trnid[2*a], id1=trnid[2*a+1];
     float g0=gear[6*a], g1=gear[6*a+1], g2=gear[6*a+2];
@@ -319,7 +336,7 @@ kernel void general_actuator_kinematics(
       }
     } else if (t==3) {
       for (int q=0;q<nq;++q) len+=fixed_length_map[a*max(nq,1)+q]*qpos[qbase+uint(q)];
-      for (int d=0;d<nv;++d) mom[d]=fixed_moment_map[a*max(nv,1)+d];
+      for (int d=0;d<nv;++d) mom[d]=fixed_moment_map[a*mstride+d];
     } else if (t==2) {
       int crank=id0, slider=id1;
       float3 sp=float3(site_pos[(so+slider)*3],site_pos[(so+slider)*3+1],site_pos[(so+slider)*3+2]);
@@ -336,13 +353,8 @@ kernel void general_actuator_kinematics(
       float sdet=0.0f;
       bool ok=det>0.0f;
       if (ok) { sdet=sqrt(det); len=av-sdet; } else { len=av; }
-      thread float jacS[96], jacStmp[96], jacP[96], jacPt[96];
-      ak_point_jac(sp, (slider>=0&&slider<nsite)?site_bodyid[slider]:0,
-        body_pos,body_quat,joint_anchor,joint_axis,body_parentid,body_jntadr,body_jntnum,
-        jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,jacS,jacStmp);
-      ak_point_jac(cp, (crank>=0&&crank<nsite)?site_bodyid[crank]:0,
-        body_pos,body_quat,joint_anchor,joint_axis,body_parentid,body_jntadr,body_jntnum,
-        jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,jacP,jacPt);
+      int slider_body = (slider>=0&&slider<nsite)?site_bodyid[slider]:0;
+      int crank_body = (crank>=0&&crank<nsite)?site_bodyid[crank]:0;
       float dlda[3], dldv[3];
       if (ok) {
         float k1=1.0f-av/sdet;
@@ -354,12 +366,17 @@ kernel void general_actuator_kinematics(
         dldv[0]=axis.x; dldv[1]=axis.y; dldv[2]=axis.z;
       }
       for (int d=0;d<nv;++d) {
+        float3 jpS, jrS, jpP, jrP;
+        ak_point_jac_dof(sp, slider_body, d,
+          body_pos,body_quat,joint_anchor,joint_axis,body_parentid,body_jntadr,body_jntnum,
+          jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jpS,&jrS);
+        ak_point_jac_dof(cp, crank_body, d,
+          body_pos,body_quat,joint_anchor,joint_axis,body_parentid,body_jntadr,body_jntnum,
+          jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jpP,&jrP);
         float row=0.0f;
-        float3 jr=float3(jacStmp[0*32+d],jacStmp[1*32+d],jacStmp[2*32+d]);
-        float3 cx=cross(jr,axis);
+        float3 cx=cross(jrS,axis);
         for (int k=0;k<3;++k) {
-          float jp = (k==0?jacP[0*32+d]:(k==1?jacP[1*32+d]:jacP[2*32+d]))
-                   - (k==0?jacS[0*32+d]:(k==1?jacS[1*32+d]:jacS[2*32+d]));
+          float jp = (k==0?(jpP.x-jpS.x):(k==1?(jpP.y-jpS.y):(jpP.z-jpS.z)));
           float axj = k==0?cx.x:(k==1?cx.y:cx.z);
           float dd0 = k==0?dlda[0]:(k==1?dlda[1]:dlda[2]);
           float dd1 = k==0?dldv[0]:(k==1?dldv[1]:dldv[2]);
@@ -369,20 +386,21 @@ kernel void general_actuator_kinematics(
       }
       len*=g0;
     } else if (t==4) {
-      thread float Jt[96], Jr[96];
       int sb=(id0>=0&&id0<nsite)?site_bodyid[id0]:0;
       float3 sp=float3(site_pos[(so+id0)*3],site_pos[(so+id0)*3+1],site_pos[(so+id0)*3+2]);
       float4 sq=float4(site_quat[(so+id0)*4],site_quat[(so+id0)*4+1],site_quat[(so+id0)*4+2],site_quat[(so+id0)*4+3]);
-      ak_point_jac(sp,sb,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
-        body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,Jt,Jr);
       if (id1==-1) {
         float3x3 sm=ak_quat2mat(sq);
         float3 wt=sm*float3(g0,g1,g2);
         float3 wr=sm*float3(gear[6*a+3],gear[6*a+4],gear[6*a+5]);
         len=0.0f;
-        for (int d=0;d<nv;++d)
-          mom[d]=Jt[0*32+d]*wt.x+Jt[1*32+d]*wt.y+Jt[2*32+d]*wt.z
-                +Jr[0*32+d]*wr.x+Jr[1*32+d]*wr.y+Jr[2*32+d]*wr.z;
+        for (int d=0;d<nv;++d) {
+          float3 jp, jr;
+          ak_point_jac_dof(sp,sb,d,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
+            body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jp,&jr);
+          mom[d]=jp.x*wt.x+jp.y*wt.y+jp.z*wt.z
+                +jr.x*wr.x+jr.y*wr.y+jr.z*wr.z;
+        }
       } else {
         int rsb=(id1>=0&&id1<nsite)?site_bodyid[id1]:0;
         float3 rp=float3(site_pos[(so+id1)*3],site_pos[(so+id1)*3+1],site_pos[(so+id1)*3+2]);
@@ -394,8 +412,9 @@ kernel void general_actuator_kinematics(
         int common=-1;
         if (da0>=0&&da1>=0) {
           int x0=da0,x1=da1,guard=0;
-          while (x0!=x1&&guard<64) {
-            if (x0<x1) x1=(x1>=0&&x1<1024)?dof_parentid[x1]:-1; else x0=(x0>=0&&x0<1024)?dof_parentid[x0]:-1;
+          int max_guard = mstride * 2 + 4;
+          while (x0!=x1&&guard<max_guard) {
+            if (x0<x1) x1=(x1>=0&&x1<nv)?dof_parentid[x1]:-1; else x0=(x0>=0&&x0<nv)?dof_parentid[x0]:-1;
             if (x0==-1||x1==-1) break;
             guard++;
           }
@@ -406,30 +425,23 @@ kernel void general_actuator_kinematics(
         bool has_t = (g0!=0.0f||g1!=0.0f||g2!=0.0f);
         bool has_r = (gear[6*a+3]!=0.0f||gear[6*a+4]!=0.0f||gear[6*a+5]!=0.0f);
         if (has_t) {
-          thread float Jr0[96], Jt0[96];
-          ak_point_jac(rp,rsb,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
-            body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,Jt0,Jr0);
           float3 vec=sp-rp;
           float3x3 rm=ak_quat2mat(rq);
           float3 vloc=transpose(rm)*vec;
           len+=dot(vloc,float3(g0,g1,g2));
-          for (int d=0;d<nv;++d) {
-            Jt[0*32+d]-=Jt0[0*32+d]; Jt[1*32+d]-=Jt0[1*32+d]; Jt[2*32+d]-=Jt0[2*32+d];
-          }
-          int da=common;
-          int g2_=0;
-          while (da>=0&&g2_<64) {
-            Jt[0*32+da]=0.0f; Jt[1*32+da]=0.0f; Jt[2*32+da]=0.0f;
-            da=(da>=0&&da<1024)?dof_parentid[da]:-1;
-            g2_++;
-          }
           float3 wt=rm*float3(g0,g1,g2);
-          for (int d=0;d<nv;++d) mom[d]+=Jt[0*32+d]*wt.x+Jt[1*32+d]*wt.y+Jt[2*32+d]*wt.z;
+          for (int d=0;d<nv;++d) {
+            if (ak_is_common_ancestor_dof(d, common, nv, dof_parentid)) continue;
+            float3 jp, jr, jp0, jr0;
+            ak_point_jac_dof(sp,sb,d,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
+              body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jp,&jr);
+            ak_point_jac_dof(rp,rsb,d,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
+              body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jp0,&jr0);
+            float3 diff = jp - jp0;
+            mom[d]+=diff.x*wt.x+diff.y*wt.y+diff.z*wt.z;
+          }
         }
         if (has_r) {
-          thread float Jr0[96], Jt0[96];
-          ak_point_jac(rp,rsb,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
-            body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,Jt0,Jr0);
           float4 q0=float4(site_quat[(so+id0)*4],site_quat[(so+id0)*4+1],site_quat[(so+id0)*4+2],site_quat[(so+id0)*4+3]);
           // The pinned rotational length constructs local_site_quat *
           // body_xquat, whereas FK exposes body_xquat * local_site_quat.
@@ -442,19 +454,18 @@ kernel void general_actuator_kinematics(
           float4 source_ref=ak_qmul(ak_qmul(ak_qconj(bqr),rq),bqr);
           float3 vec=ak_quat2vel(ak_qmul(ak_qconj(source_ref),source_q));
           len+=dot(vec,float3(gear[6*a+3],gear[6*a+4],gear[6*a+5]));
-          for (int d=0;d<nv;++d) {
-            Jr[0*32+d]-=Jr0[0*32+d]; Jr[1*32+d]-=Jr0[1*32+d]; Jr[2*32+d]-=Jr0[2*32+d];
-          }
-          int da=common;
-          int g3_=0;
-          while (da>=0&&g3_<64) {
-            Jr[0*32+da]=0.0f; Jr[1*32+da]=0.0f; Jr[2*32+da]=0.0f;
-            da=(da>=0&&da<1024)?dof_parentid[da]:-1;
-            g3_++;
-          }
           float3x3 rm=ak_quat2mat(rq);
           float3 wr=rm*float3(gear[6*a+3],gear[6*a+4],gear[6*a+5]);
-          for (int d=0;d<nv;++d) mom[d]+=Jr[0*32+d]*wr.x+Jr[1*32+d]*wr.y+Jr[2*32+d]*wr.z;
+          for (int d=0;d<nv;++d) {
+            if (ak_is_common_ancestor_dof(d, common, nv, dof_parentid)) continue;
+            float3 jp, jr, jp0, jr0;
+            ak_point_jac_dof(sp,sb,d,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
+              body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jp,&jr);
+            ak_point_jac_dof(rp,rsb,d,body_pos,body_quat,joint_anchor,joint_axis,body_parentid,
+              body_jntadr,body_jntnum,jnt_type,jnt_dofadr,nbody,njnt,nv,bo,jo,&jp0,&jr0);
+            float3 diff = jr - jr0;
+            mom[d]+=diff.x*wr.x+diff.y*wr.y+diff.z*wr.z;
+          }
         }
       }
     }
@@ -462,7 +473,6 @@ kernel void general_actuator_kinematics(
     for (int d=0;d<nv;++d) vel+=mom[d]*qvel[vbase+uint(d)];
     out_length[ubase+uint(a)]=len;
     out_velocity[ubase+uint(a)]=vel;
-    for (int d=0;d<nv;++d) out_moment[(ubase+uint(a))*uint(max(nv,1))+uint(d)]=mom[d];
   }
 }
 

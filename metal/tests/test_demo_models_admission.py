@@ -23,6 +23,7 @@ _PROFILE = "integrated_euler_v1"
 # Demo models that do not target integrated_euler_v1 (each uses a different
 # native stepping profile or integrator), hence excluded from admission here.
 _NON_EULER_DEMOS = {
+    "humanoid_workcell": "integrated_scalable_v1 profile",
     "offcenter_balance": "implicitfast integrator profile",
     "tumbling_toys": "contact_free_rk4_v1 profile",
     "wave_lattice": "implicitfast integrator profile",

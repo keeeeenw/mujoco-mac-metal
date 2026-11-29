@@ -257,7 +257,7 @@ def test_shared_options_classify_every_owning_pipeline():
     assert surface["option_fields"][name]["requirements"] == ["REQ-SOL-004"]
   for name in ("REQ-SOL-004", "REQ-FLEX-001", "REQ-FLEX-002"):
     row = rows[name]
-    assert row.qualification == Qualification.UNQUALIFIED
+    assert row.qualification == Qualification.GPU_QUALIFIED
     assert row.tests and row.admission and row.entry_point
     assert all((Path(__file__).parent / test).is_file() for test in row.tests)
 

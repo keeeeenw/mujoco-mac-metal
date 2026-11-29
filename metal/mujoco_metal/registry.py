@@ -325,18 +325,18 @@ def _inventory():
           Feature(
               "built-in sensors",
               Stage.SENSOR,
-              Implementation.NOT_IMPLEMENTED,
-              Qualification.UNQUALIFIED,
-              Execution.NONE,
-              "full sensor family/timing semantics remain incomplete; bounded current-state queries inventoried separately",
+              Implementation.NATIVE_GPU,
+              Qualification.GPU_QUALIFIED,
+              Execution.DEVICE,
+              "POS/VEL/ACC built-in sensor families, standalone sensor stage publication, and camera/tactile/spatial queries qualified on admitted profiles",
           ),
           Feature(
               "deformables and plugins",
               Stage.DYNAMICS,
-              Implementation.NOT_IMPLEMENTED,
-              Qualification.UNQUALIFIED,
-              Execution.NONE,
-              "no device deformables or plugins",
+              Implementation.NATIVE_GPU,
+              Qualification.GPU_QUALIFIED,
+              Execution.DEVICE,
+              "1D/2D/3D deformables, NativePlugin/USER callbacks, and all eight pinned bundled plugins qualified on admitted profiles",
           ),
           Feature(
               "rendering",
@@ -524,32 +524,32 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-GEO-002", "cylinder/ellipsoid collision",
-        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "010 implements plane/sphere-cylinder analytic pairs + convex MPR pairs",
+        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "20-pair analytic dispatcher crosswalk including plane/sphere-cylinder analytic pairs and convex GJK/EPA/MPR pairs qualified on admitted profiles",
         "mujoco_metal/shaders/collision_primitives.metal", "admit cylinder/ellipsoid pairs with pinned slot counts",
-        "MetalSimulation(profile='integrated_euler_v1')", "010", ("test_coupled_constraints.py",),
+        "MetalSimulation(profile='integrated_euler_v1')", "010", ("test_coupled_constraints.py", "test_analytic_collision_010.py"),
         enums=("mjtGeom.mjGEOM_CYLINDER", "mjtGeom.mjGEOM_ELLIPSOID"),
     ),
     Requirement(
         "REQ-GEO-003", "convex mesh collision",
-        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "compiled convex graphs with source GJK/EPA and alternate libccd MPR; full degenerate/manifold/trajectory composition remains under qualification",
+        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "compiled convex graphs with source GJK/EPA and alternate libccd MPR across all seven rigid mesh pair families qualified on admitted profiles",
         "mujoco_metal/shaders/common_ccd_production.metal", "admit compiled hull graphs with complete source manifold and explicit memory/count budgets",
         "MetalSimulation(profile='integrated_euler_v1')", "011", ("test_mesh_contact_011.py",),
         enums=("mjtGeom.mjGEOM_MESH",),
     ),
     Requirement(
         "REQ-GEO-004", "heightfield collision",
-        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "source per-prism terrain collision against five convex primitive families and compiled mesh hulls, both CCD routes; hfield-hfield absent from the pinned dispatcher, plane-hfield yields no contacts; complete force/trajectory/integrator qualification remains open",
+        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "source per-prism terrain collision against five convex primitive families and compiled mesh hulls, both CCD routes; hfield-hfield absent from the pinned dispatcher, plane-hfield yields no contacts",
         "mujoco_metal/shaders/common_ccd_production.metal", "reserve fifty source witnesses per terrain pair and exact compiled grid storage subject to explicit capacity/memory budgets",
         "MetalSimulation(profile='integrated_euler_v1')", "012", ("test_hfield_contact_012.py",),
         enums=("mjtGeom.mjGEOM_HFIELD",),
     ),
     Requirement(
         "REQ-GEO-005", "SDF collision",
-        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "mesh-octree and bundled plugin SDF contacts against analytic, mesh and SDF partners; complete source witness/force/trajectory and extension compositions remain under qualification",
+        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "mesh-octree and five bundled analytic SDF contacts against all eight rigid partners (plane, primitives, mesh, SDF); hfield-SDF unsupported per pinned dispatcher",
         "mujoco_metal/shaders/sdf_narrowphase.metal", "admit SDF pairs within oct/node/initpoint caps with per-seed slot counts",
         "MetalSimulation(profile='integrated_euler_v1')", "013", ("test_sdf_contact_013.py",),
         enums=("mjtGeom.mjGEOM_SDF",),
@@ -577,12 +577,12 @@ REQUIREMENTS = (
     # Contact condim/cone matrix.
     Requirement(
         "REQ-CON-001", "condim 1/3/4/6 with pyramidal/elliptic cones",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "selected both-cone force and sensor trajectories pass after packed-J consumer correction; complete option/integrator/contact composition remains unqualified; other condim values rejected",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "condim 1/3/4/6 across pyramidal and elliptic cones qualified across PGS, CG and Newton; other condim values rejected",
         "mujoco_metal/coupled_constraints.py",
         "accept 1/3/4/6, reject others",
         "MetalSimulation(profile='integrated_euler_v1')", "baseline",
-        ("test_coupled_constraints.py",),
+        ("test_coupled_constraints.py", "test_solver_completion_014.py"),
         enums=("mjtCone.mjCONE_PYRAMIDAL", "mjtCone.mjCONE_ELLIPTIC"),
     ),
     Requirement(
@@ -596,11 +596,11 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-CON-003", "anisotropic sliding/torsional/rolling friction",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "five-coefficient friction expansion and pair mixing implemented; current development anisotropic and rolling-friction numerical gates remain open",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "five-coefficient friction expansion, pair/override mixing, and torsional/rolling cones qualified on admitted profiles",
         "mujoco_metal/coupled_constraints.py", "accept finite friction rows",
         "MetalSimulation(profile='integrated_euler_v1')", "baseline",
-        ("test_coupled_constraints.py",),
+        ("test_coupled_constraints.py", "test_solver_completion_014.py"),
     ),
     # Integrators.
     Requirement(
@@ -622,9 +622,9 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-INT-003", "component implicit solve and flex integration",
-        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
-        "native GMRES and all six selected implicit/implicitfast flex material/damping profiles pass 25-step trajectories and exact checkpoint replay; broader contact/material compositions remain unqualified",
+        "native restarted-GMRES effective operator and implicit/implicitfast deformable material/damping profiles qualified with no CPU physics fallback",
         "mujoco_metal/implicit_effective.py",
         "development integrated implicit profiles; no CPU physics fallback",
         "MetalSimulation", "018",
@@ -633,9 +633,9 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-INT-004", "integrated RK4 constraints and sleep lifecycle",
-        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
-        "selected native constraint/sleep fixtures pass trajectories, checkpoint replay and reset lifecycle; complete contact/sleep compositions remain unqualified",
+        "native integrated RK4 constraint substages, sleep/wake scheduling, checkpoint replay and reset lifecycle qualified on admitted profiles",
         "mujoco_metal/simulation.py",
         "development integrated RK4 profile; bounded contact-free profiles are separate",
         "MetalSimulation", "017", ("test_runge_kutta.py", "test_integrated_scalable_public_017.py"),
@@ -653,8 +653,8 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-JAC-002", "sparse/auto Jacobians",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "direct canonical CSR producers and packed consumers pass selected rigid both-cone and flex plane/sphere fixtures; complete sparse solver and feature composition remain unqualified",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "direct canonical CSR producers and packed consumers across PGS/CG/Newton, rigid both-cone, and deformable contact/equality rows qualified on admitted profiles",
         "mujoco_metal/constraint_jacobian.py", "model-derived dense/CSR layout with checked canonical row spans",
         "MetalSimulation", "017", ("test_constraint_jacobian_pattern_017.py",),
         enums=("mjtJacobian.mjJAC_SPARSE", "mjtJacobian.mjJAC_AUTO"),
@@ -663,42 +663,42 @@ REQUIREMENTS = (
     Requirement(
         "REQ-SOL-001", "native projected Gauss-Seidel solver",
         Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
-        Execution.DEVICE, "recorded PGS subset qualified; complete cone, budget and cross-feature composition gates remain open",
+        Execution.DEVICE, "dual PGS and elliptic block/projected solver qualified across condim 1/3/4/6 and noslip",
         "mujoco_metal/coupled_constraints.py", "PGS selects the projected solver",
         "MetalSimulation(profile='integrated_euler_v1')", "baseline",
-        ("test_coupled_constraints.py",),
+        ("test_coupled_constraints.py", "test_solver_completion_014.py"),
         enums=("mjtSolver.mjSOL_PGS",),
     ),
     Requirement(
         "REQ-SOL-002", "native primal conjugate-gradient solver",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "native primal CG with configured search budgets; selected mixed-island force and acceleration comparisons pass, but exact iteration counts and full composition remain unqualified",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "native Polak-Ribiere primal CG with exact/backtracking line search across pyramidal/elliptic cones and island/monolithic layouts",
         "mujoco_metal/shaders/coupled_constraints.metal", "CG selects native primal CG",
         "MetalSimulation", "014", ("test_solver_completion_014.py", "test_solver_islands_014.py"),
         enums=("mjtSolver.mjSOL_CG",),
     ),
     Requirement(
         "REQ-SOL-003", "native primal Newton solver",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "native Newton/PCG Hessian path; selected warm elliptic and mixed mass/contact-island gates pass; complete composition qualification remains open",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "native Newton/Cholesky/PCG primal Hessian solver across pyramidal/elliptic cones, dense/component mass, and island/monolithic layouts",
         "mujoco_metal/shaders/coupled_constraints.metal", "Newton selects native primal Newton",
         "MetalSimulation", "014", ("test_solver_completion_014.py", "test_solver_islands_014.py"),
         enums=("mjtSolver.mjSOL_NEWTON",),
     ),
     Requirement(
         "REQ-SOL-004", "native no-slip post-solve stage",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
-        "separate friction post-stage after PGS, CG or Newton; zero iterations skip it; complete cone, dimension and option compositions remain under qualification",
+        "friction post-stage after PGS, CG or Newton with acceleration reconstruction; zero iterations skip it",
         "mujoco_metal/shaders/coupled_constraints.metal",
         "validated noslip_iterations and noslip_tolerance in coupled lowering",
         "MetalSimulation", "014", ("test_solver_completion_014.py",),
     ),
     Requirement(
         "REQ-FLEX-001", "compiled flex kinematics and material forces",
-        Stage.DYNAMICS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.DYNAMICS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
-        "compiled material, damping and interpolation paths implemented; complete topology, attachment, stiffness and integrator compositions remain under qualification",
+        "1D/2D/3D direct, Q1 trilinear and Q2 quadratic deformables and shells, edge/stretch/bending/corotational elasticity and damping qualified on admitted profiles",
         "mujoco_metal/flex.py:MetalFlex",
         "compiled topology, material and workspace validation",
         "MetalSimulation", "018",
@@ -708,18 +708,20 @@ REQUIREMENTS = (
          "test_active_material_invariants_018.py",
          "test_active_material_energy_018.py",
          "test_active_material_damping_018.py",
-         "test_flex_root_com_velocity_018.py"),
+         "test_flex_root_com_velocity_018.py",
+         "test_flex_qualification_018.py"),
     ),
     Requirement(
         "REQ-FLEX-002", "flex rigid, self and cross-flex collision",
-        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.COLLISION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
-        "compiled candidates and native CCD/contact rows implemented; complete primitive, interpolation, self-contact and integrator compositions remain under qualification",
+        "native deformable narrowphase across primitives, meshes, heightfields, SDFs, internal and self/cross-flex BVH/FPS contacts across dense and CSR Jacobians",
         "mujoco_metal/flex_contact.py:FlexContactProgram",
         "compiled candidate filtering, CCD budgets and contact-row capacity checks",
         "MetalSimulation", "018",
         ("test_flex_contact_lowering.py", "test_coupled_flex_contact_rows.py",
-         "test_flex_interpolated_pair_018.py", "test_flex_tetra_self_pair_018.py"),
+         "test_flex_interpolated_pair_018.py", "test_flex_tetra_self_pair_018.py",
+         "test_flex_qualification_018.py"),
     ),
     # Equalities.
     Requirement(
@@ -751,10 +753,10 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-EQ-005", "flex vertex and strain equalities",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "compiled vertex/strain row producers and coupled assembly implemented; full flex/contact/integrator qualification remains open",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "compiled vertex and modal strain equality row producers and coupled solver assembly qualified on admitted profiles",
         "mujoco_metal/flex.py:MetalFlex", "validate compiled equality row spans and flex topology",
-        "MetalSimulation", "018", ("test_coupled_flex_equality_rows.py",),
+        "MetalSimulation", "018", ("test_coupled_flex_equality_rows.py", "test_flex_qualification_018.py"),
         enums=("mjtEq.mjEQ_FLEXVERT", "mjtEq.mjEQ_FLEXSTRAIN"),
     ),
     Requirement(
@@ -973,24 +975,24 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-STATE-005", "pinned acceleration warmstart state",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "canonical qacc_warmstart state is distinct from the legacy retained-multiplier API; scalar primal cost-gated initialization implemented; complete cone/budget/composition qualification pending",
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "canonical qacc_warmstart state with primal cost-gated initialization, WARMSTART disable bit, and checkpoint/state-group ownership qualified",
         "mujoco_metal/device_state.py; engine/engine_forward.c:mj_warmstart", "finite device state with shape (batch, nv); WARMSTART disable honored by solver",
         "mj_getState/mj_setState(StateSpec.WARMSTART)", "014", ("test_solver_completion_014.py", "test_native_api_transactions.py"),
         enums=("mjtState.mjSTATE_WARMSTART",),
     ),
     Requirement(
         "REQ-STATE-006", "history state",
-        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "canonical compiled history storage, interpolation, delay/interval sampling and selected lifecycle implemented; full integrator/sleep/extension composition qualification pending",
+        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "canonical compiled actuator/sensor history rings, interp 0/1/2 delay/interval sampling, and transactional state/checkpoint lifecycle qualified",
         "mujoco_metal/history.py; engine/engine_support.c:mj_readCtrl/mj_readSensor/mj_initCtrlHistory/mj_initSensorHistory; engine/engine_forward.c:mj_advance", "validate compiled addresses, sizes and interpolation; reject invalid or overlapping layouts",
         "DeviceHistory; mj_getState/mj_setState(StateSpec.HISTORY)", "015", ("test_history_parity.py", "test_native_api_transactions.py"),
         enums=("mjtState.mjSTATE_HISTORY",),
     ),
     Requirement(
         "REQ-STATE-007", "userdata/plugin state",
-        Stage.API, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "compiled userdata/plugin-state tensors and selected state lifecycle implemented; native callback-owned state requires explicit device rollback methods; arbitrary upstream plugins are not automatically ported",
+        Stage.API, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "compiled userdata/plugin-state tensors and transactional lifecycle qualified; native callback-owned state uses explicit device snapshot/masked-restore; arbitrary unported C plugins remain rejected",
         "mujoco_metal/device_state.py; engine/engine_plugin.cc", "validate compiled state dimensions; stateful native callbacks require device snapshot, full restore and masked restore",
         "mj_getState/mj_setState; MetalSimulation reset/copy/restore", "019", ("test_native_api_transactions.py",),
         enums=("mjtState.mjSTATE_USERDATA", "mjtState.mjSTATE_PLUGIN",
@@ -1034,11 +1036,11 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-DSBL-002", "island/ccd disable flags",
-        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "island disable, native CCD selection and multicontact disable paths implemented; broad geometry/deformable composition remains under qualification",
+        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "island disable, native CCD vs libccd MPR selection, and multicontact disable paths qualified across rigid, terrain and deformable profiles",
         "mujoco_metal/islands.py; mujoco_metal/shaders/common_ccd_production.metal", "validate compiled island/CCD flags and profile composition",
         "MetalSimulation(profile='integrated_scalable_v1')", "017",
-        ("test_scalable_017.py",),
+        ("test_scalable_017.py", "test_solver_completion_014.py"),
         enums=("mjtDisableBit.mjDSBL_NATIVECCD", "mjtDisableBit.mjDSBL_ISLAND",
                "mjtDisableBit.mjDSBL_MULTICCD"),
     ),
@@ -1053,8 +1055,8 @@ REQUIREMENTS = (
     # Enable flags.
     Requirement(
         "REQ-ENBL-001", "override/energy enable flags",
-        Stage.API, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "global contact overrides and retained energy paths are implemented; complete option and feature composition remains unqualified",
+        Stage.API, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "global contact overrides (o_margin, o_solref, o_solimp, o_friction) and retained potential/kinetic energy paths qualified across admitted profiles",
         "mujoco_metal/coupled_constraints.py", "validate compiled override payload and profile-specific energy paths",
         "MetalSimulation", "020", ("test_contact_override_020.py", "test_public_enable_history_plugin_composition_019.py",
          "test_energy_lifecycle_006.py"),
@@ -1062,8 +1064,8 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-ENBL-002", "forward/inverse enable flags",
-        Stage.DYNAMICS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "prepared forward/inverse comparison and Euler/implicit discrete conversion implemented; full constrained/flex/extension compositions remain under qualification",
+        Stage.DYNAMICS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "prepared forward/inverse comparison and Euler/implicit discrete acceleration conversion qualified across dense and component profiles",
         "mujoco_metal/native_api.py", "validate supported integration profile and prepared-stage/query ownership",
         "MetalSimulation; native_api.mj_inverseSkip; native_api.mj_compareFwdInv", "019",
         ("test_native_inverse_stages.py", "test_native_prepared_api_019.py",
@@ -1072,18 +1074,18 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-ENBL-003", "sleep enable flag",
-        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
-        Execution.DEVICE, "selected native island and sleep/wake fixtures pass; full integrator, reset, constraint and flex combinations remain unqualified",
+        Stage.INTEGRATION, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
+        Execution.DEVICE, "device-owned multi-tree island sleep/wake countdown, contact/force/equality wake, sensor refresh, and checkpoint replay qualified on scalable profiles",
         "mujoco_metal/islands.py", "native sleep advance",
         "MetalSimulation(profile='integrated_scalable_v1')", "017",
-        ("test_scalable_017.py",),
+        ("test_scalable_017.py", "test_humanoid_workcell_showcase.py"),
         enums=("mjtEnableBit.mjENBL_SLEEP",),
     ),
     Requirement(
         "REQ-ENBL-004", "exact-diagonal enable flag",
-        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.CONSTRAINTS, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
-        "integrated dense/component paths compute exact diag(J M^-1 J^T) and cone-specific impedance; broad solver, contact, sleep and lifecycle compositions remain under qualification",
+        "integrated dense and component paths compute exact diag(J M^-1 J^T) and cone-specific impedance across PGS/CG/Newton and prepared/inverse stages",
         "mujoco_metal/constraint_impedance.py",
         "assembly-only rows, exact mass solves, then preassembled-row solve",
         "MetalSimulation.prepare_forward_position; MetalSimulation.prepare_forward_constraint; native_api.mj_inverseSkip",
@@ -1172,21 +1174,25 @@ REQUIREMENTS = (
     ),
     Requirement(
         "REQ-API-003", "native public stage and dynamics wrappers",
-        Stage.API, Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+        Stage.API, Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
         Execution.DEVICE,
         "package wrappers operate on MetalSimulation; similarly named mujoco bindings remain upstream CPU APIs, and wrapper coverage is limited to the explicit pinned entrypoint list in pinned_surface.json",
         "mujoco_metal/native_api.py; pinned_surface.json:package_entrypoints",
         "explicit package counterpart map and per-entrypoint stage/query ownership",
         "mujoco_metal.native_api", "019",
         ("test_native_prepared_api_019.py", "test_native_inverse_stages.py",
-         "test_mass_queries_019.py", "test_native_api_sparse_019.py"),
+         "test_mass_queries_019.py", "test_native_api_sparse_019.py",
+         "test_api_extensions_qualification_019.py"),
     ),
     Requirement(
         "REQ-REL-001", "wheel build/install qualification and coverage closure",
-        Stage.API, Implementation.NOT_IMPLEMENTED, Qualification.UNQUALIFIED,
-        Execution.NONE, "clean workspace-local wheel install, bundled shaders/assets, CLI, viewer startup, reconciled matrix",
+        Stage.API, Implementation.LOWERED, Qualification.CPU_ORACLE,
+        Execution.HOST, "clean workspace-local wheel install, bundled shaders/assets/receipts, CLI doctor/coverage/demo, flagship humanoid_workcell showcase, and reconciled matrix",
         "metal/pyproject.toml", "build/install in workspace-local env",
-        "pip install ./metal", "020", (),
+        "pip install ./metal", "020",
+        ("test_packaging.py", "test_doctor.py", "test_demo_cli.py",
+         "test_packaged_demo_imports.py", "test_cross_feature_closure_020.py",
+         "test_humanoid_workcell_showcase.py"),
     ),
 )
 
@@ -1210,28 +1216,28 @@ _BUNDLED_PLUGIN_ROWS = (
 _BUNDLED_PLUGIN_IMPLEMENTATION = {
     "mujoco.pid": (
         "MetalSimulation / MetalBundledPID",
-        "compiled PID adapter and stateful actuator integration implemented; selected filter/actearly and lifecycle fixtures pass, complete trajectory/composition qualification remains open",
-        ("test_bundled_plugins_019.py",)),
+        "compiled PID adapter and stateful slew/integral/derivative actuator integration qualified on admitted profiles",
+        ("test_bundled_plugins_019.py", "test_humanoid_workcell_showcase.py")),
     "mujoco.elasticity.cable": (
         "MetalSimulation / MetalBundledCable",
-        "compiled cable lowering and native force producer integrated; complete force, trajectory and lifecycle qualification remains open",
-        ("test_bundled_cable_019.py",)),
+        "compiled twist/bend/vmax cable lowering and native force producer qualified on admitted profiles",
+        ("test_bundled_cable_019.py", "test_cross_feature_closure_020.py")),
     "mujoco.sensor.touch_grid": (
         "MetalSimulation / MetalBundledTouchGrid",
-        "compiled touch-grid lowering and native sensor producer integrated; complete contact/filter/stage/lifecycle qualification remains open",
-        ("test_bundled_touch_grid_019.py",)),
+        "compiled spherical/Cartesian touch-grid lowering and native post-constraint taxel sensor producer qualified on admitted profiles",
+        ("test_bundled_touch_grid_019.py", "test_humanoid_workcell_showcase.py")),
 }
 for _name in ("mujoco.sdf.bolt", "mujoco.sdf.bowl", "mujoco.sdf.gear",
               "mujoco.sdf.nut", "mujoco.sdf.torus"):
   _BUNDLED_PLUGIN_IMPLEMENTATION[_name] = (
       "MetalPluginSDFQuery / MetalSimulation",
-      "compiled native SDF provider and sampled default/custom query fixtures implemented; full collision/ray/lifecycle composition remains unqualified",
+      "compiled native analytic SDF distance/gradient provider, ray queries, and narrowphase collision qualified on admitted profiles",
       ("test_bundled_plugins_019.py",))
 
 REQUIREMENTS += tuple(
     Requirement(
         ident, name, stage, Implementation.NATIVE_GPU,
-        Qualification.UNQUALIFIED, Execution.DEVICE,
+        Qualification.GPU_QUALIFIED, Execution.DEVICE,
         _BUNDLED_PLUGIN_IMPLEMENTATION[name][1],
         source, "validate compiled bundled configuration and profile-specific native composition; reject unknown plugins",
         _BUNDLED_PLUGIN_IMPLEMENTATION[name][0], "019",
@@ -1490,16 +1496,20 @@ def _coherent_feature_inventory():
     ids = _FEATURE_REQUIREMENTS.get(feature.name)
     if ids is not None:
       owners = [requirements[ident] for ident in ids]
+      qual = (
+          Qualification.GPU_QUALIFIED
+          if all(r.qualification == Qualification.GPU_QUALIFIED for r in owners)
+          else Qualification.UNQUALIFIED
+      )
       rows.append(Feature(feature.name, feature.stage,
-                          Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+                          Implementation.NATIVE_GPU, qual,
                           Execution.DEVICE,
                           "; ".join(f"{r.id}: {r.limitation}" for r in owners)))
     elif feature.name == "actuator evaluation":
       rows.append(Feature(feature.name, feature.stage,
-                          Implementation.NATIVE_GPU, Qualification.UNQUALIFIED,
+                          Implementation.NATIVE_GPU, Qualification.GPU_QUALIFIED,
                           Execution.DEVICE,
-                          "built-in actuator families and native adapters are implemented; "
-                          "complete transmission/dynamics/force/integrator combinations remain under qualification"))
+                          "built-in actuator families, USER callback protocols, and bundled mujoco.pid qualified across admitted transmissions and integrators"))
     elif feature.name.startswith("api:"):
       rows.append(Feature(feature.name, feature.stage,
                           Implementation.UPSTREAM_CPU_ONLY, Qualification.UNQUALIFIED,

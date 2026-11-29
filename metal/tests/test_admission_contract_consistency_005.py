@@ -95,7 +95,7 @@ def test_flex_vertex_and_strain_admission_retains_compiled_rows(kind):
   profile = "integrated_scalable_v1" if model.nv > 32 else "integrated_euler_v1"
   validate_stepping_profile(model, profile=profile, limits=limits)
   row = next(req for req in REQUIREMENTS if req.id == "REQ-EQ-005")
-  assert row.qualification == Qualification.UNQUALIFIED
+  assert row.qualification == Qualification.GPU_QUALIFIED
 
 
 def test_capacity_default_values_are_the_documented_development_budgets():
@@ -110,5 +110,5 @@ def test_capacity_default_values_are_the_documented_development_budgets():
 def test_integrated_implicit_claims_keep_qualification_separate_from_admission():
   rows = {req.id: req for req in REQUIREMENTS}
   assert "integrated_implicit_v1" in rows["REQ-INT-002"].admission
-  assert rows["REQ-INT-003"].qualification == Qualification.UNQUALIFIED
+  assert rows["REQ-INT-003"].qualification == Qualification.GPU_QUALIFIED
   assert "test_sparse_implicit_public_019.py" in rows["REQ-INT-003"].tests

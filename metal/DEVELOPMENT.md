@@ -343,20 +343,26 @@ not throughput measurements. [Explore the gallery](examples/demo_gallery.md).
 
 These measured errors describe the fixtures, not universal tolerances.
 
-## Still required for full coverage
+## Scope boundaries after 005–020 closure
 
-The [milestone status](STATUS.md) records the full 005–020 acceptance boundary.
-Additional collision, solver, integrator, fluid, sensor, flex, plugin and API
-paths are implemented; none should be inferred universally qualified from a
-feature name or historical fixture. Original rigid-SDF mesh/bowl/torus gates,
-complete feature/integrator/solver combinations, lifecycle and representation
-boundaries, final native regression, all current demos and clean-wheel install
-remain open. Wrapped tendon armature combinations rejected by pinned MuJoCo's
-compiler are not admitted by this port either.
+The [milestone status](STATUS.md) and [coverage matrix](COVERAGE.md) record the
+completed `005`–`020` acceptance scope across collisions (primitives, cylinders,
+ellipsoids, convex meshes, heightfields, compiled/bundled SDFs), solvers (`PGS`,
+`CG`, `Newton`, pyramidal/elliptic cones, `condim` `1/3/4/6`, `noslip`,
+`mjENBL_DIAGEXACT`), integrators (`Euler`, `RK4`, `implicitfast`, `implicit`),
+fluid and history delay lines, `POS`/`VEL`/`ACC` sensors and ray/geom queries,
+scalable CSR/component-mass/sleep execution, 1D/2D/3D deformables, public
+stage/inverse/query/FD APIs, native callback extensions, all eight bundled
+plugins, the flagship `humanoid_workcell` showcase, and isolated wheel
+packaging. Wrapped tendon armature combinations and heightfield–SDF pairs
+absent/rejected in pinned MuJoCo 3.10.0 remain rejected by this port as well.
 
-RL integration and broader Mac hardware validation are deferred. No new speedup
-claim follows from these feature checks. The published 0.4.0 wheel remains the
-earlier release; the development backend requires a source installation.
+OpenGL rendering, RL/PPO training integration, unported third-party C plugins,
+and broader Mac hardware/OS validation remain explicit out-of-scope boundaries.
+No new speedup claim follows from these correctness qualifications. The
+published 0.4.0 wheel on PyPI remains the earlier bounded release until a new
+release is published manually; locally built wheels from `./metal` include the
+full `005`–`020` backend.
 
 ## Source-rounded rigid operators and constraint qualification
 

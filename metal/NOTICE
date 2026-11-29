@@ -16,6 +16,7 @@ The native dense Cholesky solver implements standard factorization and
 triangular substitution; it is not a new numerical method.
 
 The pendulum XML/demo and benchmark model adapt the upstream Python tutorial,
+and examples/humanoid_workcell.xml adapts upstream MuJoCo model/humanoid/humanoid.xml,
 Copyright 2021 DeepMind Technologies Limited, Apache License, Version 2.0.
 
 Copyright 2026 The MuJoCo Metal contributors

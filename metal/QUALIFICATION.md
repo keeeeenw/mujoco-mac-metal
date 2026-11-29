@@ -2270,3 +2270,65 @@ with zero failures. Both Milestone 019 demos pass native vs CPU verification:
 `max_world_sensor_error = 5.8703e-8`) and 160-step `optical_inspection`
 (`max_qpos_error = 2.7045e-8`, `max_depth_error = 3.4060e-5 m`). **Milestone 020
 is next.**
+
+## Sequential cross-feature closure, flagship showcase, and wheel qualification (020) — 2026-11-29
+
+Milestone 020 is accepted for cross-feature composition, flagship all-milestone
+demonstration (`humanoid_workcell`), reconciled support/coverage contracts, and
+clean workspace-local wheel packaging and isolated execution on Apple Silicon
+Metal against the installed pinned MuJoCo 3.10.0 CPU engine
+(`libmujoco.3.10.0.dylib` and `libsdf_plugin.dylib`), with MPS CPU fallback
+disabled (`PYTORCH_ENABLE_MPS_FALLBACK=0`) and zero host physics fallback.
+**All 16 development milestones (`005`–`020`) are now accepted.**
+
+Targeted runtime and packaging repairs resolved three cross-feature items
+uncovered during flagship integration:
+1. Lifted `general_actuator_kinematics` and `ak_point_jac_dof` in
+   `transmissions.metal` from a legacy 32-DOF stack array (`float mom[32]` /
+   `Jp[96]`) to direct per-world `out_moment` slices and per-DOF kinematic-chain
+   traversal, enabling general/stateful and plugin actuators on `nv > 32`
+   articulated models (`test_actuators_007.py` + `test_humanoid_workcell_showcase.py`).
+2. Supplied `candidate_qvel=zero_qvel` to `_prepare_sleep_schedule` inside
+   `prepare_forward_position` (`simulation.py`) while retaining live
+   `state._qvel` for sleep-wake velocity probing, preventing contact velocity
+   damping (`-B * J * qvel`) from being accumulated twice across `mj_step1` and
+   `mj_step2` when `sleep="enable"` is active.
+3. Added `_producer_sources.json` and `_original013_owned_storage_key*.so` to
+   `[tool.setuptools.package-data]` in `metal/pyproject.toml` so locally built
+   wheels ship all 64 Metal shaders, pinned inventories, runtime ownership
+   receipts, and packaged demo XML/Markdown assets.
+
+Qualification evidence:
+- **Milestone 020 & packaging suites:** `88` host checks and `70` native GPU
+  checks pass across `test_bundled_sdf_first_divergence_020.py`,
+  `test_constraint_impedance_020.py`, `test_constraint_impedance_public_020.py`,
+  `test_contact_override_020.py`, `test_finite_difference_native_020.py`,
+  `test_smooth_bias_low_020.py`, `test_cross_feature_closure_020.py` (`5/5`
+  mixed-feature stress fixtures across `Euler`/`implicitfast` and
+  `Newton`/`CG`/`PGS` with checkpoint replay), `test_packaging.py`,
+  `test_doctor.py`, `test_demo_cli.py`, and `test_packaged_demo_imports.py`.
+- **Reconciled coverage contract:** `90/90` checks pass across
+  `test_coverage_contract.py`, `test_bundled_plugin_inventory.py`,
+  `test_binding_inventory.py`, `test_counterpart_source_contract_005.py`,
+  `test_admission_contract_consistency_005.py`, `test_model.py`, and
+  `test_demo_models_admission.py`, with `COVERAGE.md` regenerated verbatim from
+  `mujoco_metal.registry.coverage_table()`.
+- **Flagship `humanoid_workcell` showcase:** 75 closed-loop split steps
+  (`mj_step1` -> GPU sensor feedback -> `mj_step2`) on `integrated_scalable_v1`
+  (`nq = 66`, `nv = 63`, `nu = 15`, `na = 7`, `nsensor = 12`, `nflex = 1`,
+  `ntree = 14`, `nplugin = 3`: `mujoco.pid`, `mujoco.sdf.gear`,
+  `mujoco.sensor.touch_grid`) pass with `max_qpos_error = 3.7820e-5`,
+  `max_qvel_error = 3.9353e-3`, `max_act_error = 1.6674e-6`,
+  `max_pos_vel_sensor_error = 1.4177e-5`, `max_step_sensor_error = 3.9104e-4`,
+  `max_inverse_error = 3.9415e-5`, `max_cfrc_ext_rel_error = 3.9725e-3`,
+  `saw_spare_sleep = True`, `saw_spare_wake = True`, `tree_mismatch_steps = 0`,
+  `checkpoint_replay_exact = True`, and composite optical-depth HUD GIF
+  (`1461b644ceb535e23535faba73b84e9b621d4218d51ac023fd2c100d38d23194`).
+- **Clean workspace-local wheel verification:** Built via `pip wheel --no-deps
+  --no-build-isolation ./metal`, installed into an isolated Python 3.12
+  environment with all editable checkout paths excluded, and verified from `/tmp`
+  across `mujoco-metal doctor` (zero Torch import), `PYTORCH_ENABLE_MPS_FALLBACK=0
+  mujoco-metal doctor --gpu`, `mujoco-metal coverage`, `preflight --inventory`
+  (64 shaders, 86 requirements), `mujoco-metal demo --list`, no-Torch diagnostic
+  execution, and native Metal `haptic_calligraphy` and `humanoid_workcell`
+  `--check` runs.

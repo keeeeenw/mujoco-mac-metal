@@ -1,6 +1,6 @@
 # Development milestone status
 
-The source backend is experimental. **15 of the 16 milestones 005–020 are accepted: 005 (classification/support
+The source backend is experimental. **All 16 of the 16 milestones 005–020 are accepted: 005 (classification/support
 contract), 006 (state/model lifecycle), 007 (built-in actuation and rigid
 transmissions), 008 (spatial tendon mechanics under the admitted-model and
 integrated Euler contracts), 009 (rigid constraints and mixed composition),
@@ -12,10 +12,9 @@ collision across compiled octrees, five bundled SDF providers and all eight rigi
 016 (POS/VEL/ACC sensor families, standalone sensor stages, spatial/camera/tactile queries, and independent geom-distance and ray/multi-ray pipelines),
 017 (model-derived scalable capacities, component block-sparse mass and restarted-GMRES operators, dense/CSR/auto constraint Jacobians, candidate compaction, and device-owned multi-tree sleep/wake scheduling),
 018 (1D/2D/3D direct, Q1 trilinear and Q2 quadratic deformables, shells, elasticity/damping, flex equalities, rigid/mesh/hfield/SDF/self/cross-flex collisions with dynamic BVH traversal and 53-bit FPS contact selection, explicit/implicit integrators, and checkpoint replay),
-and 019 (public split-step/stage/inverse/query/FD/state-group APIs, NativePlugin and USER actuator/sensor device callbacks, all eight pinned bundled plugins, and haptic calligraphy & optical inspection demos).**
-Milestone 020 remains open; acceptance of state ownership does not qualify
-its remaining clean-wheel and cross-feature closure gates. Earlier bounded profiles and selected
-native fixtures have passed independent checks.
+019 (public split-step/stage/inverse/query/FD/state-group APIs, NativePlugin and USER actuator/sensor device callbacks, all eight pinned bundled plugins, and haptic calligraphy & optical inspection demos),
+and 020 (cross-feature closure across 88 host + 70 native GPU checks, flagship 63-DOF humanoid workcell showcase/replay/GIF, clean workspace-local wheel build and isolated `/tmp` verification across all 64 shaders, and reconciled support/coverage matrix).**
+Acceptance covers the documented profiles, capacity guards and test fixtures; OpenGL rendering, RL integration, unported third-party C plugins and PyPI release publication remain separate out-of-scope or manual steps.
 
 | Milestone | Area | Current status |
 |---|---|---|
@@ -34,7 +33,7 @@ native fixtures have passed independent checks.
 | 017 | Capacity, sparse execution and sleep | Qualified: 212 existing checks + 5 qualification checks; model-derived capacities (>64 DOFs, >16 pairs, >24 slots, >256 rows), component block-sparse/GMRES operators, dense/CSR/auto packed Jacobians across PGS/CG/Newton, candidate compaction, multi-tree sleep/wake/replay, and scalable marble factory & plinko GIFs |
 | 018 | Deformables | Qualified: 41 flex suites + 9 qualification checks; 1D/2D/3D direct, Q1 trilinear and Q2 quadratic deformables and shells, edge/stretch/bending/corotational elasticity and damping, mjEQ_FLEX/FLEXVERT/FLEXSTRAIN equalities, rigid/mesh/hfield/SDF/self/cross-flex contact narrowphase with dynamic BVH mj_collideTree and 53-bit FPS selection across dense/CSR Jacobians, explicit/implicit integrators, replay/reset, and 300-step deformable cable cradle GIF |
 | 019 | APIs and extensions | Qualified: 62 suites (1,008 host + 658 native GPU checks) + 3 qualification checks; split-step/stage/inverse/RNE/mass/Jacobian/spatial/FD/state-group APIs, NativePlugin & USER callbacks, all 8 bundled plugins (PID, cable, touch_grid, 5 SDFs), and haptic calligraphy & optical inspection checks/GIFs |
-| 020 | Distribution and demos | Source demos and packaging support present; final clean-wheel/native/demo gates open |
+| 020 | Distribution and demos | Qualified: 88 host + 70 native GPU checks + 90 reconciled contract checks; clean workspace-local wheel build & isolated `/tmp` verification across all 64 shaders, `doctor --gpu`, `coverage`, `demo`, no-Torch diagnostics, and flagship 75-step 63-DOF `humanoid_workcell` showcase/replay/GIF |
 
 ## Evidence and limitations
 

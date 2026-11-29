@@ -39,7 +39,13 @@ packages = ["mujoco_metal", "mujoco_metal.examples"]
 package-dir = {"mujoco_metal.examples" = "examples"}
 
 [tool.setuptools.package-data]
-mujoco_metal = ["shaders/*.metal", "pinned_enums.json", "pinned_surface.json"]
+mujoco_metal = [
+  "shaders/*.metal",
+  "pinned_enums.json",
+  "pinned_surface.json",
+  "_producer_sources.json",
+  "_original013_owned_storage_key*.so",
+]
 "mujoco_metal.examples" = ["*.xml", "*.md"]
 
 [tool.pytest.ini_options]

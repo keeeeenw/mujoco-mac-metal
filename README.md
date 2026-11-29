@@ -106,7 +106,7 @@ Milestone 016 qualifies complete `POS`/`VEL`/`ACC` sensor stages, spatial/frame/
 Milestone 017 qualifies model-derived scalable capacities above historical ceilings (`nv > 64`, `npairs > 16`, `nslots > 24`, `nrows > 256`), component block-sparse mass and restarted-GMRES implicit operators, dense/CSR/`mjJAC_AUTO` packed constraint Jacobians across `PGS`/`CG`/`Newton`, candidate compaction and broadphase pruning, device-owned multi-tree sleep/wake scheduling (`sleep="init"`/`"allowed"`, 10-frame countdown, contact/force/equality wake, sensor refresh, and checkpoint replay), and the complete scalable marble factory and marble plinko comparisons and GIFs.
 Milestone 018 qualifies native deformable (`flex` / `flexcomp`) simulation across 1D/2D/3D direct, trilinear (`Q1`) and quadratic (`Q2`) elements and shells, edge/stretch/bending/corotational-FE elasticity and damping, `mjEQ_FLEX`/`mjEQ_FLEXVERT`/`mjEQ_FLEXSTRAIN` equalities, rigid/mesh/heightfield/SDF/self/cross-flex contact narrowphase with dynamic BVH `mj_collideTree` traversal and 53-bit `filterFlexContacts` selection across dense and CSR Jacobians, explicit and implicit integrators, bitwise checkpoint replay/reset, and the 300-step deformable cable cradle comparison and GIF.
 Milestone 019 qualifies public stage/split-step and query APIs (`mj_step1`/`mj_step2`, `mj_forwardSkip`, `mj_inverse`/`mj_inverseSkip`, `mj_compareFwdInv`, `mj_rne`/`mj_rnePostConstraint`, mass/Jacobian/spatial/ray/geom-distance queries, `mjd_transitionFD`/`mjd_inverseFD`, and `mj_getState`/`mj_setState` groups), native `NativePlugin` and `mjDYN_USER`/`mjGAIN_USER`/`mjBIAS_USER`/`mjSENS_USER` callback protocols, all eight pinned bundled plugins (`mujoco.pid`, `mujoco.elasticity.cable`, `mujoco.sensor.touch_grid`, and `mujoco.sdf.{bolt,bowl,gear,nut,torus}`), and the haptic calligraphy and optical inspection carousel comparisons and GIFs.
-Milestone 020 remains open.**
+Milestone 020 qualifies cross-feature closure across 88 host and 70 native GPU checks, clean workspace-local wheel packaging and isolated-environment CLI/shader/demo execution across all 64 Metal shaders, reconciled support/coverage contracts, and the flagship 63-DOF autonomous humanoid manipulation and inspection workcell showcase. All 16 development milestones 005–020 are accepted.**
 Inventory qualification does not establish native physics correctness. Earlier
 bounded capabilities and selected development fixtures remain usable and retain
 their passing checks. Further milestones are qualified individually, in order.
@@ -184,6 +184,22 @@ execution speed. Rendering uses MuJoCo OpenGL. Most examples offer headless
 checks and GIF recording; interactive viewing is documented where available.
 The [compact gallery](metal/examples/demo_gallery.md) maps each demo to its
 physics capability.
+
+### [Autonomous humanoid manipulation & inspection workcell](metal/examples/humanoid_workcell.md)
+
+Our flagship all-milestone (`005`–`020`) showcase integrates an articulated
+humanoid (adapted from `model/humanoid/humanoid.xml`) with a precision workcell
+(`nq = 66`, `nv = 63`, `nu = 15`, `na = 7`, `ntree = 14`, `nplugin = 3`) on
+`integrated_scalable_v1`: component block-sparse mass and automatic CSR
+constraint Jacobians, elliptic frictional `Newton` contact across primitives, a
+convex `mesh` guide wedge, an `hfield` relief pad and a bundled `mujoco.sdf.gear`
+workpiece, stateful `filterexact` servos and `mujoco.pid` clamp control, a
+`16 × 12` optical `rangefinder` depth camera and `mujoco.sensor.touch_grid` palm
+array, island sleep/wake scheduling, a 1D deformable `flexcomp` umbilical cable,
+and closed-loop split-step `mj_step1`/`mj_step2` control (`3.78e-5` max `qpos`
+error and bitwise-exact checkpoint replay across 75 steps).
+
+![Humanoid workcell: flagship all-milestone native Metal showcase](metal/examples/assets/humanoid_workcell.gif)
 
 ### [Haptic calligraphy](metal/examples/haptic_calligraphy.md)
 
@@ -422,11 +438,14 @@ every feature combination. Additional cylinder/ellipsoid, mesh, heightfield,
 SDF, flex, solver, integrator, sensor and API paths are implemented in development,
 with different qualification levels documented in the [coverage contract](metal/COVERAGE.md).
 
-Remaining open milestones cover full solver/integrator matrices, sensors/rays,
-scalable/sleep composition, deformable flex physics, public API/extension
-closure, current wheel installation and complete cross-feature requalification.
-Historical clips demonstrate the configurations recorded in their guides; they
-do not qualify every current configuration.
+All 16 development milestones (`005`–`020`) are accepted on current `main` for
+their documented profiles, capacities and test fixtures; see the reconciled
+[coverage contract](metal/COVERAGE.md). Locally built wheels from `./metal` ship
+all 64 Metal shaders, pinned inventories, runtime receipts and runnable demo
+assets; the historical **0.4.0** wheel on PyPI remains the earlier bounded
+release until a new version is published manually. Historical clips demonstrate
+the configurations recorded in their guides; they do not claim universal
+Cartesian-product compatibility across arbitrary models.
 
 Per-environment model randomization is not connected to native stepping. Native
 rendering, RL integration, robot deployment, Linux/CUDA integration and broader
