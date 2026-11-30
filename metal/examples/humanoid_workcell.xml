@@ -9,7 +9,7 @@
           iterations="30" ls_iterations="15" tolerance="1e-8"
           jacobian="auto" density="1.2" viscosity="0.00002"
           sdf_iterations="2" sdf_initpoints="1" sleep_tolerance="0.03">
-    <flag sleep="enable" energy="enable" fwdinv="enable"/>
+    <flag sleep="enable" energy="enable"/>
   </option>
 
   <visual>
@@ -106,7 +106,9 @@
     <body name="workbench" pos="0.46 0 0">
       <geom name="bench_top" type="box" pos="0 0 1.22" size="0.26 0.42 0.03"
             material="bench_mat" condim="3" contype="0" conaffinity="0" friction="0.45 0.01 0.002"/>
-      <geom name="gear_anvil" type="sphere" pos="-0.05 -0.14 1.01" size="0.24"
+      <geom name="anvil_plate" type="cylinder" pos="-0.05 -0.14 1.252" size="0.085 0.004"
+            rgba="0.34 0.42 0.52 1" contype="0" conaffinity="0"/>
+      <geom name="gear_anvil" type="sphere" pos="-0.05 -0.14 1.01" size="0.24" group="4"
             material="bench_mat" condim="3" contype="2" conaffinity="2" friction="0.45 0.01 0.002"/>
       <geom name="bench_leg_fl" type="cylinder" pos="-0.20 -0.36 0.60" size="0.028 0.60"
             material="bench_mat" contype="0" conaffinity="0"/>
@@ -122,8 +124,14 @@
             rgba="0.28 0.38 0.44 1" condim="1" contype="4" conaffinity="4"/>
       <geom name="gantry_post" type="box" pos="0.22 0.38 1.62" size="0.025 0.025 0.38"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="gantry_beam" type="box" pos="0.06 0.19 2.00" size="0.18 0.22 0.022"
+      <geom name="gantry_beam" type="box" pos="0.10 0.14 2.00" size="0.16 0.28 0.022"
             material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="gimbal_mount" type="cylinder" pos="-0.02 -0.10 1.972" size="0.018 0.016"
+            material="bench_mat" contype="0" conaffinity="0"/>
+      <geom name="umbilical_port_a" type="cylinder" pos="0.20 0.34 1.968" size="0.016 0.014"
+            material="clamp_mat" contype="0" conaffinity="0"/>
+      <geom name="umbilical_port_b" type="cylinder" pos="0.00 -0.06 1.968" size="0.016 0.014"
+            material="clamp_mat" contype="0" conaffinity="0"/>
       <site name="pulley_anchor" pos="0.16 0.28 1.97" size="0.014"/>
       <site name="waist_harness_post" pos="-0.46 0.0 1.02" size="0.018"/>
       <!-- Harness support post behind humanoid -->
@@ -184,12 +192,14 @@
       <site name="spare_site" pos="0 0 0" size="0.01"/>
     </body>
 
-    <!-- Overhead deformable umbilical cable (Milestone 018 MetalFlex 1D cable) -->
-    <flexcomp name="power_umbilical" type="grid" count="9 1 1" spacing="0.05 0.05 0.05"
-              pos="-0.26 0.16 1.58" dim="1" radius="0.012" mass="0.24" rgba="0.95 0.42 0.22 1">
+    <!-- Overhead deformable umbilical cable spanning gantry post to camera boom -->
+    <flexcomp name="power_umbilical" type="grid" count="10 1 1" spacing="0.0497 0.05 0.05"
+              pos="0.56 0.14 1.96" euler="0 0 -116.565" dim="1" radius="0.009"
+              mass="0.24" rgba="0.20 0.76 0.86 1">
       <contact contype="0" conaffinity="0"/>
-      <edge stiffness="45" damping="1.8"/>
+      <edge stiffness="32" damping="1.6"/>
       <pin id="0"/>
+      <pin id="9"/>
     </flexcomp>
 
     <!-- Full articulated humanoid adapted from model/humanoid/humanoid.xml -->

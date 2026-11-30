@@ -16,7 +16,7 @@
 | `015` | Ambient air fluid medium (`density="1.2"`, `viscosity="0.00002"`) inertia-box drag + stateful actuator activation integration |
 | `016` | Multi-stage `POS`/`VEL`/`ACC` sensors: `16 x 12` (`192`-ray) optical `rangefinder` depth camera, torso IMU (`framepos`, `framelinvel`, `gyro`, `accelerometer`), wrist `force`/`torque` wrench sensors, and bundled `mujoco.sensor.touch_grid` (`3 x 3 x 3`) tactile palm array |
 | `017` | Scalable capacities (`nv=63 > 32`), automatic sparse CSR constraint Jacobians (`jacobian="auto"`), component block-sparse mass, and native island sleep/wake (`spare_roller` damps to sleep after 11 steps and wakes on mid-episode impulse with zero tree-state mismatches) |
-| `018` | Native `MetalFlex` 1D deformable overhead power/telemetry umbilical cable (`<flexcomp type="grid" count="9 1 1" dim="1">`) with pinned gantry anchor and edge damping (`0.263 m` dynamic excursion) |
+| `018` | Native `MetalFlex` 1D deformable overhead power/telemetry umbilical cable (`<flexcomp type="grid" count="10 1 1" dim="1">`) draped between the gantry post and camera boom (`0.263 m` dynamic excursion) |
 | `019`–`020` | Split-step closed-loop control (`mj_step1` -> GPU sensor feedback -> `mj_step2`), post-episode `mj_sensorPos` / `mj_rnePostConstraint` / `mj_inverse` / `mj_compareFwdInv` verification, bundled compiled plugins (`mujoco.pid`, `mujoco.sdf.gear`, `mujoco.sensor.touch_grid`), bitwise-exact mid-episode `snapshot`/`restore` replay, and packaged `mujoco-metal demo humanoid_workcell` CLI execution |
 
 ## Recorded 75-Step Qualification Summary

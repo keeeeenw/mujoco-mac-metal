@@ -324,7 +324,7 @@ class HumanoidWorkcellScene:
         self.max_depth_change, float(np.max(np.abs(depth - self._initial_depth)))
     )
 
-    flex_qpos = self.actual.qpos[-27:].copy()
+    flex_qpos = self.actual.qpos[-24:].copy()
     if self._initial_flex_pos is None:
       self._initial_flex_pos = flex_qpos
     self.max_flex_motion = max(
@@ -492,6 +492,8 @@ class WorkcellRecorder:
     self.camera.distance = 2.25
     self.camera.azimuth = 136.0
     self.camera.elevation = -18.0
+    self.scene_option = mujoco.MjvOption()
+    self.scene_option.geomgroup[3] = 1
     self.snapshots = []
 
   def capture(self, scene: HumanoidWorkcellScene) -> None:
@@ -531,7 +533,9 @@ class WorkcellRecorder:
         vis_data.mocap_quat[:] = mquat
         vis_data.time = sim_t
         mujoco.mj_forward(self.model, vis_data)
-        renderer.update_scene(vis_data, camera=self.camera)
+        renderer.update_scene(
+            vis_data, camera=self.camera, scene_option=self.scene_option
+        )
         canvas = self.Image.new("RGB", (880, 560), (18, 25, 36))
         canvas.paste(self.Image.fromarray(renderer.render().copy()), (0, 34))
         draw = self.ImageDraw.Draw(canvas)
@@ -619,8 +623,13 @@ def main(argv=None) -> int:
   print(json.dumps(payload, sort_keys=True))
 
   if not args.headless and args.viewer_seconds > 0:
-    from demo_viewer import launch_passive_viewer
-    launch_passive_viewer(scene.model, scene.actual, seconds=args.viewer_seconds)
+    import mujoco.viewer
+    with mujoco.viewer.launch_passive(scene.model, scene.actual) as viewer:
+      viewer.opt.geomgroup[3] = 1
+      end_t = time.monotonic() + float(args.viewer_seconds)
+      while viewer.is_running() and time.monotonic() < end_t:
+        scene.step()
+        viewer.sync()
   return 0
 
 
