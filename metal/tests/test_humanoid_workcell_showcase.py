@@ -35,6 +35,57 @@ def test_humanoid_workcell_cpu_mode_and_lazy_torch_import():
   assert rep["checkpoint_replay_exact"] is True
 
 
+def test_humanoid_workcell_zero_visual_clipping_across_all_geoms():
+  """Verify zero unintended geom overlap (> 2 mm) across all visible geoms over 75 steps."""
+  import humanoid_workcell
+
+  xml_path = humanoid_workcell.Path(humanoid_workcell.__file__).with_suffix(".xml")
+  spec = mujoco.MjSpec.from_string(xml_path.read_text())
+  spec.option.sdf_initpoints = 10
+  for geom in spec.geoms:
+    if geom.group == 4:
+      geom.contype = 0
+      geom.conaffinity = 0
+    elif geom.type in (mujoco.mjtGeom.mjGEOM_HFIELD, mujoco.mjtGeom.mjGEOM_MESH):
+      geom.contype = 1
+      geom.conaffinity = 1
+    elif geom.type == mujoco.mjtGeom.mjGEOM_SDF:
+      geom.contype = 2
+      geom.conaffinity = 2
+    else:
+      geom.contype = 3
+      geom.conaffinity = 3
+  audit_model = spec.compile()
+  audit_data = mujoco.MjData(audit_model)
+
+  scene = humanoid_workcell.HumanoidWorkcellScene(mode="cpu")
+  for step in range(76):
+    if step > 0:
+      scene.step()
+    audit_data.qpos[:] = scene.actual.qpos
+    audit_data.mocap_pos[:] = scene.actual.mocap_pos
+    audit_data.mocap_quat[:] = scene.actual.mocap_quat
+    mujoco.mj_forward(audit_model, audit_data)
+    for c_idx in range(audit_data.ncon):
+      c = audit_data.contact[c_idx]
+      g1, g2 = int(c.geom1), int(c.geom2)
+      if g1 < 0 or g2 < 0:
+        continue
+      b1, b2 = int(audit_model.geom_bodyid[g1]), int(audit_model.geom_bodyid[g2])
+      if (
+          b1 == b2
+          or int(audit_model.body_parentid[b1]) == b2
+          or int(audit_model.body_parentid[b2]) == b1
+      ):
+        continue
+      n1 = mujoco.mj_id2name(audit_model, mujoco.mjtObj.mjOBJ_GEOM, g1)
+      n2 = mujoco.mj_id2name(audit_model, mujoco.mjtObj.mjOBJ_GEOM, g2)
+      assert c.dist >= -0.002, (
+          f"Visual clipping detected at step {step}: {n1} <-> {n2} "
+          f"penetration = {c.dist * 1000:.2f} mm"
+      )
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(
     os.getenv("MUJOCO_METAL_RUN_GPU") != "1",

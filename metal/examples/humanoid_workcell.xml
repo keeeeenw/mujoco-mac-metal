@@ -8,17 +8,17 @@
   <option timestep="0.002" integrator="Euler" solver="Newton" cone="elliptic"
           iterations="30" ls_iterations="15" tolerance="1e-8"
           jacobian="auto" density="1.2" viscosity="0.00002"
-          sdf_iterations="2" sdf_initpoints="1" sleep_tolerance="0.03">
+          sdf_iterations="3" sdf_initpoints="1" sleep_tolerance="0.03">
     <flag sleep="enable" energy="enable"/>
   </option>
 
   <visual>
     <map force="0.1" zfar="20"/>
     <rgba haze="0.12 0.18 0.26 1"/>
-    <global offwidth="1280" offheight="720" elevation="-22" azimuth="138"/>
+    <global offwidth="1280" offheight="720" elevation="-20" azimuth="136"/>
   </visual>
 
-  <statistic center="0.28 0 0.88" extent="1.8"/>
+  <statistic center="0.28 0 0.92" extent="1.8"/>
 
   <extension>
     <plugin plugin="mujoco.pid">
@@ -51,14 +51,15 @@
              rgb1="0.12 0.16 0.22" rgb2="0.19 0.25 0.33"/>
     <material name="floor_mat" texture="floor_tex" texrepeat="6 6" texuniform="true" reflectance="0.12"/>
     <material name="bench_mat" rgba="0.24 0.30 0.38 1" specular="0.35" shininess="0.4"/>
+    <material name="pedestal_mat" rgba="0.32 0.39 0.48 1" specular="0.45" shininess="0.5"/>
     <material name="gear_mat" rgba="0.92 0.64 0.16 1" specular="0.6" shininess="0.6"/>
     <material name="clamp_mat" rgba="0.20 0.72 0.78 1" specular="0.45"/>
 
     <mesh name="gear_mesh"><plugin instance="work_gear"/></mesh>
     <mesh name="guide_wedge"
-          vertex="-0.08 -0.03  0.00   0.08 -0.03  0.00   0.08  0.03  0.00  -0.08  0.03  0.00
-                  -0.06 -0.015 0.035  0.06 -0.015 0.035  0.06  0.015 0.035 -0.06  0.015 0.035"/>
-    <hfield name="pad_relief" nrow="6" ncol="6" size="0.18 0.18 0.014 0.015"
+          vertex="-0.07 -0.025 0.00   0.07 -0.025 0.00   0.07  0.025 0.00  -0.07  0.025 0.00
+                  -0.05 -0.012 0.032  0.05 -0.012 0.032  0.05  0.012 0.032 -0.05  0.012 0.032"/>
+    <hfield name="pad_relief" nrow="6" ncol="6" size="0.09 0.09 0.012 0.010"
             elevation="0.2 0.3 0.3 0.3 0.3 0.2
                        0.3 0.1 0.0 0.0 0.1 0.3
                        0.3 0.0 0.0 0.0 0.0 0.3
@@ -71,7 +72,7 @@
     <motor ctrlrange="-1 1" ctrllimited="true"/>
     <default class="humanoid">
       <geom type="capsule" condim="3" friction="0.8 0.01 0.002" material="body_mat"
-            contype="0" conaffinity="0" solimp="0.9 0.99 0.003" solref="0.015 1"/>
+            contype="0" conaffinity="0" solimp="0.92 0.99 0.002" solref="0.012 1"/>
       <joint type="hinge" damping="1.2" stiffness="4" armature="0.015"
              limited="true" solimplimit="0 0.99 0.01"/>
       <default class="joint_big">
@@ -100,60 +101,77 @@
     <light name="fill_light" pos="0.8 1.4 2.4" diffuse="0.45 0.50 0.58" specular="0.15 0.15 0.15"/>
 
     <geom name="floor" type="plane" size="4 4 0.05" material="floor_mat" condim="3"
-          contype="1" conaffinity="1"/>
+          contype="1" conaffinity="1" solimp="0.95 0.995 0.001" solref="0.010 1"/>
 
-    <!-- Workcell inspection bench, gantry, convex guide wedge, and relief hfield -->
-    <body name="workbench" pos="0.46 0 0">
-      <geom name="bench_top" type="box" pos="0 0 1.22" size="0.26 0.42 0.03"
+    <!-- Ergonomic waist-height workcell bench (top surface at z = 1.04 m) -->
+    <body name="workbench" pos="0.54 0 0">
+      <geom name="bench_top" type="box" pos="0 0 1.015" size="0.24 0.44 0.025"
             material="bench_mat" condim="3" contype="0" conaffinity="0" friction="0.45 0.01 0.002"/>
-      <geom name="anvil_plate" type="cylinder" pos="-0.05 -0.14 1.252" size="0.085 0.004"
-            rgba="0.34 0.42 0.52 1" contype="0" conaffinity="0"/>
-      <geom name="gear_anvil" type="sphere" pos="-0.05 -0.14 1.01" size="0.24" group="4"
-            material="bench_mat" condim="3" contype="2" conaffinity="2" friction="0.45 0.01 0.002"/>
-      <geom name="bench_leg_fl" type="cylinder" pos="-0.20 -0.36 0.60" size="0.028 0.60"
+      <!-- Cylindrical machined gear chuck (top at z = 1.147 m) + polished center spindle -->
+      <geom name="gear_pedestal" type="cylinder" pos="-0.06 -0.13 1.0935" size="0.084 0.0535"
+            material="pedestal_mat" condim="3" contype="0" conaffinity="0"/>
+      <geom name="chuck_spindle" type="capsule" fromto="-0.06 -0.13 1.145 -0.06 -0.13 1.215" size="0.008"
+            rgba="0.72 0.78 0.86 1" contype="0" conaffinity="0"/>
+      <geom name="pedestal_crown_1" type="sphere" pos="-0.108 -0.130 1.1035" size="0.045" group="4"
+            condim="3" contype="2" conaffinity="2" friction="0.22 0.005 0.001"
+            solimp="0.97 0.998 0.001" solref="0.006 1"/>
+      <geom name="pedestal_crown_2" type="sphere" pos="-0.012 -0.130 1.1035" size="0.045" group="4"
+            condim="3" contype="2" conaffinity="2" friction="0.22 0.005 0.001"
+            solimp="0.97 0.998 0.001" solref="0.006 1"/>
+      <geom name="pedestal_crown_3" type="sphere" pos="-0.060 -0.178 1.1035" size="0.045" group="4"
+            condim="3" contype="2" conaffinity="2" friction="0.22 0.005 0.001"
+            solimp="0.97 0.998 0.001" solref="0.006 1"/>
+      <geom name="pedestal_crown_4" type="sphere" pos="-0.060 -0.082 1.1035" size="0.045" group="4"
+            condim="3" contype="2" conaffinity="2" friction="0.22 0.005 0.001"
+            solimp="0.97 0.998 0.001" solref="0.006 1"/>
+      <geom name="bench_leg_fl" type="cylinder" pos="-0.19 -0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="bench_leg_fr" type="cylinder" pos="-0.20  0.36 0.60" size="0.028 0.60"
+      <geom name="bench_leg_fr" type="cylinder" pos="-0.19  0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="bench_leg_bl" type="cylinder" pos=" 0.20 -0.36 0.60" size="0.028 0.60"
+      <geom name="bench_leg_bl" type="cylinder" pos=" 0.19 -0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="bench_leg_br" type="cylinder" pos=" 0.20  0.36 0.60" size="0.028 0.60"
+      <geom name="bench_leg_br" type="cylinder" pos=" 0.19  0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="guide_rail" type="mesh" mesh="guide_wedge" pos="-0.03 -0.04 1.25"
+      <!-- Station B: Convex mesh guide wedge for PID clamp carriage -->
+      <geom name="guide_rail" type="mesh" mesh="guide_wedge" pos="0.06 0.23 1.04"
             rgba="0.38 0.48 0.58 1" contype="8" conaffinity="8"/>
-      <geom name="inspection_pad" type="hfield" hfield="pad_relief" pos="0.04 -0.25 1.25"
-            rgba="0.28 0.38 0.44 1" condim="1" contype="4" conaffinity="4"/>
-      <geom name="gantry_post" type="box" pos="0.22 0.38 1.62" size="0.025 0.025 0.38"
+      <!-- Station C: Heightfield relief pad for vertical calibration probe -->
+      <geom name="inspection_pad" type="hfield" hfield="pad_relief" pos="0.09 -0.33 1.045"
+            rgba="0.28 0.38 0.44 1" condim="1" contype="4" conaffinity="4"
+            solimp="0.96 0.995 0.001" solref="0.008 1"/>
+      <!-- Overhead gantry frame and cable collars -->
+      <geom name="gantry_post" type="box" pos="0.18 0.38 1.48" size="0.025 0.025 0.44"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="gantry_beam" type="box" pos="0.10 0.14 2.00" size="0.16 0.28 0.022"
+      <geom name="gantry_beam" type="box" pos="0.04 0.14 1.92" size="0.18 0.28 0.022"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="gimbal_mount" type="cylinder" pos="-0.02 -0.10 1.972" size="0.018 0.016"
+      <geom name="gimbal_mount" type="cylinder" pos="-0.06 -0.08 1.892" size="0.018 0.016"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="umbilical_port_a" type="cylinder" pos="0.20 0.34 1.968" size="0.016 0.014"
+      <geom name="umbilical_port_a" type="cylinder" pos="0.08 0.365 1.888" size="0.016 0.014"
             material="clamp_mat" contype="0" conaffinity="0"/>
-      <geom name="umbilical_port_b" type="cylinder" pos="0.00 -0.06 1.968" size="0.016 0.014"
+      <geom name="umbilical_port_b" type="cylinder" pos="0.08 -0.085 1.888" size="0.016 0.014"
             material="clamp_mat" contype="0" conaffinity="0"/>
-      <site name="pulley_anchor" pos="0.16 0.28 1.97" size="0.014"/>
-      <site name="waist_harness_post" pos="-0.46 0.0 1.02" size="0.018"/>
-      <!-- Harness support post behind humanoid -->
-      <geom name="harness_column" type="cylinder" pos="-0.58 0.0 0.52" size="0.032 0.52"
+      <site name="pulley_anchor" pos="0.14 0.28 1.89" size="0.014"/>
+      <site name="waist_harness_post" pos="-0.65 0.0 1.02" size="0.016"/>
+      <!-- Rear harness support post cleanly behind the humanoid (world x = -0.28 to -0.11) -->
+      <geom name="harness_column" type="cylinder" pos="-0.82 0.0 0.52" size="0.028 0.52"
             material="bench_mat" contype="0" conaffinity="0"/>
-      <geom name="harness_boom" type="capsule" fromto="-0.58 0 1.02 -0.14 0 1.02" size="0.02"
+      <geom name="harness_boom" type="capsule" fromto="-0.82 0 1.02 -0.66 0 1.02" size="0.016"
             material="bench_mat" contype="0" conaffinity="0"/>
 
       <!-- PID-driven precision clamp carriage (slide joint + spatial tendon site) -->
-      <body name="clamp_carriage" pos="-0.04 0.06 1.285" sleep="never">
-        <joint name="clamp_slide" type="slide" axis="0 -1 0" limited="true"
-               range="-0.18 0.18" damping="2.5" frictionloss="0.04"/>
-        <geom name="clamp_jaw" type="box" size="0.045 0.022 0.032" mass="0.25"
+      <body name="clamp_carriage" pos="0.06 0.11 1.074" sleep="never">
+        <joint name="clamp_slide" type="slide" axis="0 1 0" limited="true"
+               range="-0.14 0.14" damping="2.5" frictionloss="0.04"/>
+        <geom name="clamp_jaw" type="box" size="0.042 0.020 0.032" mass="0.25"
               material="clamp_mat" condim="3" contype="8" conaffinity="8"/>
-        <geom name="clamp_bumper" type="sphere" pos="0 -0.028 0" size="0.020" mass="0.10"
+        <geom name="clamp_bumper" type="sphere" pos="0 0.026 0" size="0.018" mass="0.10"
               material="clamp_mat" condim="3" contype="8" conaffinity="8"/>
-        <site name="clamp_tip" pos="-0.045 -0.022 0" size="0.01"/>
-        <site name="clamp_cable_eye" pos="0.02 0.01 0.03" size="0.01"/>
+        <site name="clamp_tip" pos="-0.042 0.020 0" size="0.01"/>
+        <site name="clamp_cable_eye" pos="0.02 -0.01 0.03" size="0.01"/>
       </body>
 
       <!-- Gravity-compensated overhead inspection gimbal (ball joint + optical depth camera) -->
-      <body name="sensor_gimbal" pos="-0.02 -0.10 1.94" gravcomp="1" sleep="never">
+      <body name="sensor_gimbal" pos="-0.06 -0.08 1.86" gravcomp="1" sleep="never">
         <joint name="gimbal_ball" type="ball" damping="1.8" stiffness="6.0" limited="true" range="0 25"/>
         <geom name="gimbal_housing" type="ellipsoid" size="0.055 0.042 0.035" mass="0.25"
               rgba="0.22 0.68 0.74 1" contype="0" conaffinity="0"/>
@@ -161,40 +179,43 @@
       </body>
     </body>
 
-    <!-- Mocap reference target beacon -->
-    <body name="target_beacon" mocap="true" pos="0.41 -0.15 1.32">
-      <geom name="beacon_marker" type="sphere" size="0.022" rgba="1.0 0.30 0.48 0.75"
+    <!-- Mocap reference target beacon hovering cleanly above the workzone -->
+    <body name="target_beacon" mocap="true" pos="0.48 -0.13 1.36">
+      <geom name="beacon_marker" type="sphere" size="0.018" rgba="1.0 0.30 0.48 0.75"
             contype="0" conaffinity="0"/>
     </body>
 
-    <!-- Bundled mujoco.sdf.gear workpiece manipulated on the bench -->
-    <body name="gear_workpiece" pos="0.41 -0.14 1.285" sleep="never">
+    <!-- Bundled mujoco.sdf.gear workpiece seated on rotary chuck & spindle (z = 1.1485 m) -->
+    <body name="gear_workpiece" pos="0.48 -0.13 1.173" sleep="never">
       <freejoint name="gear_free"/>
       <geom name="gear_sdf" type="sdf" mesh="gear_mesh" mass="0.28" group="3"
             material="gear_mat" condim="3" contype="2" conaffinity="2"
-            friction="0.42 0.01 0.002"><plugin instance="work_gear"/></geom>
+            friction="0.42 0.01 0.002" solimp="0.96 0.995 0.001" solref="0.008 1">
+        <plugin instance="work_gear"/>
+      </geom>
       <site name="gear_center" pos="0 0 0" size="0.012"/>
     </body>
 
-    <!-- Relief-pad calibration probe contacting the heightfield -->
-    <body name="pad_probe" pos="0.50 -0.25 1.275" sleep="never">
+    <!-- Relief-pad calibration probe contacting the heightfield at Station C -->
+    <body name="pad_probe" pos="0.63 -0.33 1.072" sleep="never">
       <joint name="pad_vert" type="slide" axis="0 0 1" damping="2.5" limited="true" range="-0.06 0.08"/>
-      <geom name="pad_sphere" type="sphere" size="0.024" mass="0.15"
-            rgba="0.88 0.48 0.86 1" condim="1" contype="4" conaffinity="4"/>
+      <geom name="pad_sphere" type="sphere" size="0.022" mass="0.15"
+            rgba="0.88 0.48 0.86 1" condim="1" contype="4" conaffinity="4"
+            solimp="0.96 0.995 0.001" solref="0.008 1"/>
     </body>
 
-    <!-- Spare inspection actuator carriage: sleeps after 11 steps, woken mid-episode -->
-    <body name="spare_roller" pos="0.58 -0.34 1.305" sleep="allowed">
+    <!-- Station D: Spare inspection carriage (sleeps after 11 steps, woken at step 45) -->
+    <body name="spare_roller" pos="0.62 0.35 1.070" sleep="allowed">
       <joint name="spare_slide" type="slide" axis="1 0 0" damping="0.8"
-             limited="true" range="-0.12 0.12"/>
-      <geom name="spare_sphere" type="sphere" size="0.030" mass="0.20"
+             limited="true" range="-0.10 0.10"/>
+      <geom name="spare_sphere" type="sphere" size="0.028" mass="0.20"
             rgba="0.35 0.86 0.52 1" contype="0" conaffinity="0"/>
       <site name="spare_site" pos="0 0 0" size="0.01"/>
     </body>
 
     <!-- Overhead deformable umbilical cable spanning gantry post to camera boom -->
-    <flexcomp name="power_umbilical" type="grid" count="10 1 1" spacing="0.0497 0.05 0.05"
-              pos="0.56 0.14 1.96" euler="0 0 -116.565" dim="1" radius="0.009"
+    <flexcomp name="power_umbilical" type="grid" count="10 1 1" spacing="0.05 0.05 0.05"
+              pos="0.62 0.14 1.88" euler="0 0 90" dim="1" radius="0.009"
               mass="0.24" rgba="0.20 0.76 0.86 1">
       <contact contype="0" conaffinity="0"/>
       <edge stiffness="32" damping="1.6"/>
@@ -203,7 +224,7 @@
     </flexcomp>
 
     <!-- Full articulated humanoid adapted from model/humanoid/humanoid.xml -->
-    <body name="torso" pos="0 0 1.278" childclass="humanoid" sleep="never">
+    <body name="torso" pos="0 0 1.281" childclass="humanoid" sleep="never">
       <freejoint name="root"/>
       <geom name="torso_geom" fromto="0 -0.07 0 0 0.07 0" size="0.07"/>
       <geom name="waist_upper" fromto="-0.01 -0.06 -0.12 -0.01 0.06 -0.12" size="0.06"/>
@@ -266,7 +287,8 @@
           <joint name="elbow_right" axis="0 -1 1" class="elbow"/>
           <geom name="lower_arm_right_geom" fromto="0.01 0.01 0.01 0.17 0.17 0.17" size="0.031"/>
           <body name="hand_right" pos="0.18 0.18 0.18">
-            <geom name="hand_right_geom" type="sphere" size="0.042" contype="2" conaffinity="2"/>
+            <geom name="hand_right_geom" type="sphere" size="0.040" contype="2" conaffinity="2"
+                  solimp="0.95 0.995 0.001" solref="0.008 1"/>
             <site name="right_wrist_wrench" pos="0 0 0" size="0.012"/>
             <site name="right_palm_touch" pos="0.02 0 -0.01" size="0.035 0.035 0.035"/>
           </body>
@@ -281,7 +303,7 @@
           <joint name="elbow_left" axis="0 -1 -1" class="elbow"/>
           <geom name="lower_arm_left_geom" fromto="0.01 -0.01 0.01 0.17 -0.17 0.17" size="0.031"/>
           <body name="hand_left" pos="0.18 -0.18 0.18">
-            <geom name="hand_left_geom" type="sphere" size="0.04" contype="0" conaffinity="0"/>
+            <geom name="hand_left_geom" type="sphere" size="0.040" contype="0" conaffinity="0"/>
             <site name="left_hand_site" pos="0 0 0" size="0.012"/>
           </body>
         </body>
@@ -296,7 +318,7 @@
 
   <equality>
     <connect name="torso_stabilizer" body1="workbench" body2="torso"
-             anchor="-0.54 0 1.02" solref="0.02 1.0" solimp="0.92 0.99 0.002"/>
+             anchor="-0.64 0 1.02" solref="0.02 1.0" solimp="0.92 0.99 0.002"/>
   </equality>
 
   <tendon>
@@ -308,7 +330,7 @@
       <joint joint="hip_y_left" coef="0.5"/>
       <joint joint="knee_left" coef="-0.5"/>
     </fixed>
-    <spatial name="clamp_return_tendon" stiffness="12.0" damping="1.5" springlength="0.88">
+    <spatial name="clamp_return_tendon" stiffness="12.0" damping="1.5" springlength="0.84">
       <site site="pulley_anchor"/>
       <site site="clamp_cable_eye"/>
     </spatial>
@@ -345,7 +367,7 @@
 
     <!-- Bundled mujoco.pid actuator driving the precision clamp carriage -->
     <plugin name="clamp_pid_drive" joint="clamp_slide" plugin="mujoco.pid"
-            instance="clamp_pid" actdim="2" ctrlrange="-0.18 0.14" ctrllimited="true"/>
+            instance="clamp_pid" actdim="2" ctrlrange="-0.14 0.14" ctrllimited="true"/>
   </actuator>
 
   <sensor>

@@ -66,21 +66,21 @@ def _closed_loop_commands(
 
   mocap_pos = np.array(
       [
-          0.41 + 0.035 * np.sin(2.4 * t),
-          -0.15 + 0.045 * np.cos(2.0 * t),
-          1.325 + 0.015 * np.sin(3.2 * t),
+          0.48 + 0.030 * np.sin(2.4 * t),
+          -0.13 + 0.035 * np.cos(2.0 * t),
+          1.36 + 0.015 * np.sin(3.2 * t),
       ],
       dtype=np.float32,
   )
 
   ctrl = np.zeros(model.nu, dtype=np.float32)
-  reach_err_x = float(np.clip(gear_xyz[0] - 0.38, -0.10, 0.10))
-  reach_err_y = float(np.clip(gear_xyz[1] + 0.04, -0.10, 0.10))
-  ctrl[0] = np.float32(-0.52 - 1.2 * reach_err_x + 0.18 * np.sin(3.5 * t))
-  ctrl[1] = np.float32(0.36 + 1.1 * reach_err_y + 0.14 * np.cos(3.0 * t))
-  ctrl[2] = np.float32(-0.48 + 0.20 * np.sin(2.8 * t))
-  ctrl[3] = np.float32(0.28 + 0.12 * np.cos(2.2 * t))
-  ctrl[4] = np.float32(-0.35 + 0.10 * np.sin(2.2 * t))
+  reach_err_x = float(np.clip(gear_xyz[0] - 0.48, -0.10, 0.10))
+  reach_err_y = float(np.clip(gear_xyz[1] + 0.13, -0.10, 0.10))
+  ctrl[0] = np.float32(0.84 - 0.6 * reach_err_x + 0.06 * np.sin(2.6 * t))
+  ctrl[1] = np.float32(-0.14 + 0.6 * reach_err_y + 0.22 * np.sin(3.4 * t))
+  ctrl[2] = np.float32(-0.22 + 0.08 * np.cos(2.8 * t))
+  ctrl[3] = np.float32(-0.18 + 0.08 * np.cos(2.2 * t))
+  ctrl[4] = np.float32(0.32 + 0.08 * np.sin(2.2 * t))
   ctrl[5] = np.float32(0.05 * np.sin(1.8 * t))
   ctrl[6] = np.float32(0.08)
   ctrl[7] = np.float32(0.0)
@@ -488,8 +488,8 @@ class WorkcellRecorder:
     self.model = model
     self.path = Path(destination)
     self.camera = mujoco.MjvCamera()
-    self.camera.lookat[:] = [0.22, -0.06, 1.16]
-    self.camera.distance = 2.25
+    self.camera.lookat[:] = [0.26, -0.02, 1.08]
+    self.camera.distance = 2.32
     self.camera.azimuth = 136.0
     self.camera.elevation = -18.0
     self.scene_option = mujoco.MjvOption()
