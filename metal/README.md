@@ -1,21 +1,16 @@
-# Metal package documentation
+# Metal Backend Documentation Hub
 
-The [main project README](../README.md) covers current source and the **0.4.0** release, including
-contributions, installation, all demo GIFs, measured performance and limitations.
-This directory contains the optional experimental package and its technical guides.
+Welcome to the technical documentation for **MuJoCo Mac Metal** (`mujoco_metal`). For a high-level overview, quick start, performance snapshot, and visual demo showcase, start with the [main repository README](../README.md).
 
-- [Milestone status](STATUS.md): accepted scope, partial capabilities and known gaps.
-- [Qualification record](QUALIFICATION.md): current publication checks and historical native evidence.
-- [Install and diagnose](INSTALL.md): dependencies, PyPI and source setup, GPU checks.
-- [Supported profiles and qualification](DEVELOPMENT.md): precise physics coverage,
-  CPU-reference evidence and remaining feature gaps.
-- [API and state contracts](API.md): primitives, device buffers, stepping inputs,
-  reset/restore and failure semantics.
-- [Apple Silicon FAQ](FAQ.md): physics versus rendering, OpenGL, JAX, other backends
-  and the scope of local validation.
-- [Runnable demo index](examples/demo_gallery.md): capabilities and launch guides.
-- [Benchmarks](benchmarks/README.md): CPU/Metal measurements and reproduction.
-- [License](LICENSE) and [attribution](NOTICE).
+## Technical Guides & References
 
-Full MuJoCo compatibility remains unfinished. Use the selected profile's guards
-and coverage guide when deciding whether a model is supported.
+- **[Coverage Matrix (`COVERAGE.md`)](COVERAGE.md):** Reconciled feature-by-feature and binding-by-binding support contract against MuJoCo `3.10.0`.
+- **[Milestone Status (`STATUS.md`)](STATUS.md):** Detailed engineering summary for all 16 completed milestones (`005`–`020`) and historical test evidence.
+- **[Install & Diagnostics (`INSTALL.md`)](INSTALL.md):** Source setup, local wheel builds (`64` bundled Metal shaders), PyPI notes, `doctor --gpu`, and `mjpython` viewer setup.
+- **[Architecture & Profiles (`DEVELOPMENT.md`)](DEVELOPMENT.md):** Execution profiles (`integrated_scalable_v1`, `integrated_euler_v1`, etc.), pipeline stages, solver behavior, and fixture tolerances.
+- **[API & State Contracts (`API.md`)](API.md):** `MetalSimulation`, stage/query/inverse APIs, persistent MPS device buffers, residual precision planes, selective resets, and checkpoint snapshots.
+- **[Qualification Record (`QUALIFICATION.md`)](QUALIFICATION.md):** Reproducibility manifests, CPU-vs-Metal parity gates, and hardware/environment scope.
+- **[Runnable Demo Gallery (`examples/demo_gallery.md`)](examples/demo_gallery.md):** Index of all 33 native Metal demos, physics capabilities, and launch commands.
+- **[Benchmarks (`benchmarks/README.md`)](benchmarks/README.md):** M1 Max throughput measurements, CPU comparison methodology, and reproduction scripts.
+- **[Apple Silicon FAQ (`FAQ.md`)](FAQ.md):** Metal physics vs. OpenGL rendering, PyTorch MPS vs. JAX/MLX, and troubleshooting tips.
+- **[License (`LICENSE`)](LICENSE) & [Attribution (`NOTICE`)](NOTICE).**
