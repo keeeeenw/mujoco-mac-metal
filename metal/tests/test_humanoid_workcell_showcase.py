@@ -36,8 +36,9 @@ def test_humanoid_workcell_cpu_mode_and_lazy_torch_import():
 
 
 def test_humanoid_workcell_zero_visual_clipping_across_all_geoms():
-  """Verify zero unintended geom overlap (> 2 mm) across all visible geoms over 75 steps."""
+  """Verify zero clipping, tethered monotonic umbilical cord, and continuous crank contact over 210 steps."""
   import humanoid_workcell
+  import numpy as np
 
   xml_path = humanoid_workcell.Path(humanoid_workcell.__file__).with_suffix(".xml")
   spec = mujoco.MjSpec.from_string(xml_path.read_text())
@@ -57,6 +58,20 @@ def test_humanoid_workcell_zero_visual_clipping_across_all_geoms():
       geom.conaffinity = 3
   audit_model = spec.compile()
   audit_data = mujoco.MjData(audit_model)
+
+  left_site_id = mujoco.mj_name2id(
+      audit_model, mujoco.mjtObj.mjOBJ_SITE, "left_hand_site"
+  )
+  hand_right_gid = mujoco.mj_name2id(
+      audit_model, mujoco.mjtObj.mjOBJ_GEOM, "hand_right_geom"
+  )
+  crank_gid = mujoco.mj_name2id(
+      audit_model, mujoco.mjtObj.mjOBJ_GEOM, "gear_crank_handle"
+  )
+  gear_bid = mujoco.mj_name2id(
+      audit_model, mujoco.mjtObj.mjOBJ_BODY, "gear_workpiece"
+  )
+  fromto = np.zeros(6, dtype=np.float64)
 
   scene = humanoid_workcell.HumanoidWorkcellScene(mode="cpu")
   for step in range(211):
@@ -83,6 +98,40 @@ def test_humanoid_workcell_zero_visual_clipping_across_all_geoms():
       assert c.dist >= -0.002, (
           f"Visual clipping detected at step {step}: {n1} <-> {n2} "
           f"penetration = {c.dist * 1000:.2f} mm"
+      )
+
+    # 1. Overhead deformable cord must stay physically plugged into the left-hand scanner (< 2 mm)
+    tether_gap = float(
+        np.linalg.norm(
+            audit_data.flexvert_xpos[-1] - audit_data.site_xpos[left_site_id]
+        )
+    )
+    assert tether_gap <= 0.002, (
+        f"Cord detached from left scanner at step {step}: gap = {tether_gap * 1000:.2f} mm"
+    )
+
+    # 2. Cord must maintain a strictly monotonic vertical profile (no J-hook sag or zig-zag buckling)
+    assert np.all(np.diff(audit_data.flexvert_xpos[:, 2]) < 0.0), (
+        f"Non-monotonic umbilical cord profile at step {step}: z={audit_data.flexvert_xpos[:, 2]}"
+    )
+
+    # 3. Once engaged (step >= 65), right hand must stay in continuous contact with the crank shaft
+    #    with at least 1.5 cm of crank handle rising visibly above the top of hand_right_geom.
+    if step >= 65:
+      crank_dist = float(
+          mujoco.mj_geomDistance(
+              audit_model, audit_data, hand_right_gid, crank_gid, 0.2, fromto
+          )
+      )
+      assert crank_dist <= 0.001, (
+          f"Right hand lost contact with crank handle at step {step}: "
+          f"dist = {crank_dist * 1000:.2f} mm"
+      )
+      hand_top_z = float(audit_data.geom_xpos[hand_right_gid, 2] + 0.038)
+      crank_top_z = float(audit_data.xpos[gear_bid, 2] + 0.196 + 0.014)
+      assert crank_top_z - hand_top_z >= 0.020, (
+          f"Right hand rode above crank shaft at step {step}: "
+          f"hand_top_z={hand_top_z:.3f}, crank_top_z={crank_top_z:.3f}"
       )
 
 

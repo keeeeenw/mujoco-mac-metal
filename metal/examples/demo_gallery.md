@@ -5,7 +5,7 @@ simulations with CPU MuJoCo reference checks; the clips are not benchmarks.
 
 | Demo | What to watch | Native capability |
 |---|---|---|
-| **[Humanoid workcell showcase](humanoid_workcell.md)** | **Humanoid cranks a `22 cm` golden SDF gear `~110°` while a belt-driven PID shuttle wakes and feeds a workpiece under a live `16 × 12` depth camera** | **Flagship all-milestone (`005`–`020`) showcase: `nv = 64` CSR + component mass, SDF/mesh/hfield/elliptic `Newton`, `mujoco.pid` + `filterexact` + `touch_grid`, contact sleep/wake, 1D `flexcomp`, split-step `mj_step1`/`mj_step2` + `mj_inverse`/`mj_rnePostConstraint`, `2.21e-6` max `qpos` error, bitwise replay** |
+| **[Humanoid workcell showcase](humanoid_workcell.md)** | **Humanoid cranks a `20 cm` golden SDF gear `~140°` with its right hand while holding a cord-tethered scanner in its left hand as a PID shuttle wakes and feeds a workpiece under a live `16 × 12` depth camera** | **Flagship all-milestone (`005`–`020`) showcase: `nv = 64` CSR + component mass, SDF/mesh/hfield/elliptic `Newton`, `mujoco.pid` + `filterexact` + `touch_grid`, contact sleep/wake, tethered 1D `flexcomp`, split-step `mj_step1`/`mj_step2` + `mj_inverse`/`mj_rnePostConstraint`, `4.03e-7` max `qpos` error, bitwise replay** |
 | [Spacecraft approach](space_docking.md) | Three craft chase moving markers with different damping | Applied generalized forces and Euler damping |
 | [Spring flower](kinetic_sculpture.md) | Four petals fold and respond to a breeze | Springs, damping, gravity compensation and Cartesian forces |
 | [Tumbling toys](tumbling_toys.md) | Colorful asymmetric objects spin around three different axes | Quaternion-aware RK4 |

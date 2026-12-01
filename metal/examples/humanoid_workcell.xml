@@ -15,7 +15,7 @@
   <visual>
     <map force="0.1" zfar="20"/>
     <rgba haze="0.12 0.18 0.26 1"/>
-    <global offwidth="1280" offheight="720" elevation="-20" azimuth="136"/>
+    <global offwidth="1280" offheight="720" elevation="-20" azimuth="138"/>
   </visual>
 
   <statistic center="0.28 0 0.92" extent="1.8"/>
@@ -33,9 +33,9 @@
     <plugin plugin="mujoco.sdf.gear">
       <instance name="work_gear">
         <config key="alpha" value="0.12"/>
-        <config key="diameter" value="0.22"/>
+        <config key="diameter" value="0.20"/>
         <config key="teeth" value="12"/>
-        <config key="thickness" value="0.044"/>
+        <config key="thickness" value="0.040"/>
         <config key="innerdiameter" value="0.040"/>
       </instance>
     </plugin>
@@ -72,7 +72,7 @@
     <motor ctrlrange="-1 1" ctrllimited="true"/>
     <default class="humanoid">
       <geom type="capsule" condim="3" friction="0.8 0.01 0.002" material="body_mat"
-            contype="16" conaffinity="0" solimp="0.92 0.99 0.002" solref="0.015 1"/>
+            contype="0" conaffinity="0" solimp="0.92 0.99 0.002" solref="0.015 1"/>
       <joint type="hinge" damping="1.8" stiffness="5" armature="0.02"
              limited="true" solimplimit="0 0.99 0.01"/>
       <default class="joint_big">
@@ -105,11 +105,11 @@
 
     <!-- Ergonomic waist-height assembly bench (top surface at z = 1.04 m) -->
     <body name="workbench" pos="0.54 0 0">
-      <geom name="bench_top" type="box" pos="0 0 1.015" size="0.24 0.44 0.025"
+      <geom name="bench_top" type="box" pos="0.025 0 1.015" size="0.215 0.44 0.025"
             material="bench_mat" condim="3" contype="16" conaffinity="0" friction="0.45 0.01 0.002"/>
-      <geom name="bench_leg_fl" type="cylinder" pos="-0.19 -0.39 0.495" size="0.026 0.495"
+      <geom name="bench_leg_fl" type="cylinder" pos="-0.165 -0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="16" conaffinity="0"/>
-      <geom name="bench_leg_fr" type="cylinder" pos="-0.19  0.39 0.495" size="0.026 0.495"
+      <geom name="bench_leg_fr" type="cylinder" pos="-0.165  0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="16" conaffinity="0"/>
       <geom name="bench_leg_bl" type="cylinder" pos=" 0.19 -0.39 0.495" size="0.026 0.495"
             material="bench_mat" contype="16" conaffinity="0"/>
@@ -117,43 +117,40 @@
             material="bench_mat" contype="16" conaffinity="0"/>
 
       <!-- RIGHT STATION: Rotary Gear Indexing Chuck + Center Spindle -->
-      <geom name="gear_pedestal" type="cylinder" pos="-0.06 -0.15 1.092" size="0.108 0.052"
+      <geom name="gear_pedestal" type="cylinder" pos="-0.05 -0.15 1.076" size="0.098 0.036"
             material="pedestal_mat" condim="3" contype="16" conaffinity="0"/>
-      <geom name="chuck_spindle" type="cylinder" pos="-0.06 -0.15 1.168" size="0.016 0.032"
+      <geom name="chuck_spindle" type="cylinder" pos="-0.05 -0.15 1.135" size="0.016 0.032"
             rgba="0.76 0.82 0.88 1" contype="16" conaffinity="0"/>
 
-      <!-- LEFT STATION: Belt-Driven Linear Feeder Track (no ceiling string!) -->
+      <!-- LEFT STATION: Belt-Driven Linear Feeder Track -->
       <geom name="feeder_rail_track" type="box" pos="0.02 0.15 1.043" size="0.17 0.034 0.003"
             rgba="0.17 0.21 0.27 1" contype="16" conaffinity="0"/>
       <geom name="belt_pulley_rear" type="cylinder" pos="0.18 0.15 1.058" size="0.014 0.016"
             material="pedestal_mat" contype="16" conaffinity="0"/>
       <site name="pulley_anchor" pos="0.18 0.15 1.064" size="0.008"/>
-      <!-- Machined convex mesh guide rail alongside the feeder lane -->
       <geom name="guide_rail" type="mesh" mesh="guide_wedge" pos="0.02 0.215 1.04"
             rgba="0.36 0.46 0.56 1" contype="8" conaffinity="8"/>
-      <!-- Textured heightfield calibration pad on far-left corner of bench -->
       <geom name="inspection_pad" type="hfield" hfield="pad_relief" pos="-0.06 0.335 1.044"
             rgba="0.26 0.38 0.44 1" condim="1" contype="4" conaffinity="4"
             solimp="0.96 0.995 0.001" solref="0.012 1"/>
 
-      <!-- Overhead Camera Gantry & Neat Under-Beam Power Conduit -->
+      <!-- Overhead Tool-Balancer Gantry & Camera Boom (extends over left hand at world (0.36, 0.17)!) -->
       <geom name="gantry_post" type="box" pos="0.19 0.39 1.48" size="0.024 0.024 0.44"
             material="bench_mat" contype="16" conaffinity="0"/>
-      <geom name="gantry_beam" type="box" pos="0.05 0.14 1.92" size="0.17 0.28 0.020"
+      <geom name="gantry_beam" type="box" pos="-0.01 0.16 1.92" size="0.23 0.26 0.020"
             material="bench_mat" contype="16" conaffinity="0"/>
-      <geom name="gimbal_mount" type="cylinder" pos="-0.045 -0.042 1.892" size="0.018 0.016"
+      <geom name="gimbal_mount" type="cylinder" pos="-0.045 -0.05 1.892" size="0.018 0.016"
             material="bench_mat" contype="16" conaffinity="0"/>
-      <geom name="umbilical_port_a" type="cylinder" pos="0.14 0.38 1.894" size="0.013 0.010"
-            material="pedestal_mat" contype="16" conaffinity="0"/>
-      <geom name="umbilical_port_b" type="cylinder" pos="0.14 -0.12 1.894" size="0.013 0.010"
-            material="pedestal_mat" contype="16" conaffinity="0"/>
+      <!-- Overhead strain-relief reel directly above the left hand's tethered scanner tool (world 0.36, 0.17, 1.892) -->
+      <geom name="umbilical_reel" type="cylinder" pos="-0.18 0.17 1.892" size="0.022 0.016"
+            material="clamp_mat" contype="16" conaffinity="0"/>
       <site name="waist_harness_post" pos="-0.65 0.0 1.02" size="0.014"/>
       <geom name="harness_column" type="cylinder" pos="-0.82 0.0 0.52" size="0.026 0.52"
             material="bench_mat" contype="16" conaffinity="0"/>
       <geom name="harness_boom" type="capsule" fromto="-0.82 0 1.02 -0.66 0 1.02" size="0.015"
             material="bench_mat" contype="16" conaffinity="0"/>
 
-      <!-- PID-driven linear feeder shuttle: glides forward (-x), physically waking & pushing the green puck! -->
+      <!-- PID-driven linear feeder shuttle: glides forward (-x), waking & pushing the green puck -->
       <body name="clamp_carriage" pos="0.12 0.15 1.072" sleep="never">
         <joint name="clamp_slide" type="slide" axis="-1 0 0" limited="true"
                range="-0.02 0.18" damping="3.5" frictionloss="0.03"/>
@@ -167,7 +164,7 @@
       </body>
 
       <!-- Gravity-compensated overhead optical depth camera -->
-      <body name="sensor_gimbal" pos="-0.045 -0.042 1.86" gravcomp="1" sleep="never">
+      <body name="sensor_gimbal" pos="-0.045 -0.05 1.86" gravcomp="1" sleep="never">
         <joint name="gimbal_ball" type="ball" damping="2.2" stiffness="8.0" limited="true" range="0 25"/>
         <geom name="gimbal_housing" type="ellipsoid" size="0.052 0.040 0.032" mass="0.25"
               rgba="0.22 0.68 0.74 1" contype="0" conaffinity="0"/>
@@ -175,27 +172,26 @@
       </body>
     </body>
 
-    <!-- Gantry-mounted green LED status beacon (mocap, cleanly integrated on gantry!) -->
-    <body name="target_beacon" mocap="true" pos="0.48 -0.06 1.955">
-      <geom name="beacon_marker" type="sphere" size="0.016" rgba="0.25 0.92 0.55 0.95"
+    <!-- Gantry-mounted green LED status beacon -->
+    <body name="target_beacon" mocap="true" pos="0.495 -0.05 1.955">
+      <geom name="beacon_marker" type="sphere" size="0.015" rgba="0.25 0.92 0.55 0.95"
             contype="0" conaffinity="0"/>
     </body>
 
-    <!-- Spindle-mounted 22 cm Golden 12-Tooth SDF Gear + Crank Handle -->
-    <body name="gear_workpiece" pos="0.48 -0.15 1.168" sleep="never">
-      <joint name="gear_spin" type="hinge" axis="0 0 1" limited="false" stiffness="0" damping="0.035"/>
-      <!-- High-contrast spoke indicator & red crank handle so gear rotation is unmistakable! -->
-      <geom name="gear_spoke_bar" type="box" pos="-0.050 -0.026 0.025" euler="0 0 28"
+    <!-- Heavy damped 20 cm Golden 12-Tooth SDF Gear + Vertical Machinist Crank Handle -->
+    <body name="gear_workpiece" pos="0.49 -0.15 1.135" sleep="never">
+      <joint name="gear_spin" type="hinge" axis="0 0 1" limited="false" stiffness="0" damping="0.48"/>
+      <geom name="gear_spoke_bar" type="box" pos="-0.045 -0.028 0.023" euler="0 0 32"
             size="0.028 0.009 0.004" rgba="0.16 0.22 0.30 1" contype="0" conaffinity="0"/>
-      <geom name="gear_crank_handle" type="capsule" fromto="-0.078 -0.040 0.024 -0.078 -0.040 0.082"
-            size="0.014" rgba="0.90 0.28 0.24 1" condim="3" contype="2" conaffinity="2"
-            friction="0.9 0.02 0.002" solimp="0.97 0.998 0.001" solref="0.008 1"/>
-      <geom name="gear_sdf" type="sdf" mesh="gear_mesh" mass="0.32" group="3"
+      <geom name="gear_crank_handle" type="capsule" fromto="-0.075 -0.046 0.022 -0.075 -0.046 0.196"
+            size="0.014" rgba="0.92 0.30 0.24 1" condim="3" contype="2" conaffinity="2"
+            friction="0.95 0.02 0.002" solimp="0.97 0.998 0.001" solref="0.008 1"/>
+      <geom name="gear_sdf" type="sdf" mesh="gear_mesh" mass="0.35" group="3"
             material="gear_mat" condim="3" contype="2" conaffinity="2"
             friction="0.85 0.02 0.002" solimp="0.96 0.998 0.001" solref="0.012 1">
         <plugin instance="work_gear"/>
       </geom>
-      <site name="gear_center" pos="-0.078 -0.040 0.055" size="0.010"/>
+      <site name="gear_center" pos="-0.075 -0.046 0.068" size="0.010"/>
     </body>
 
     <!-- Calibration sensor probe resting cleanly on the far-left heightfield pad -->
@@ -206,7 +202,7 @@
             solimp="0.96 0.995 0.001" solref="0.012 1"/>
     </body>
 
-    <!-- Green workpiece puck on the feeder track: sleeps after 11 steps, then WAKES ON CONTACT when pushed by the cyan PID shuttle! -->
+    <!-- Green workpiece puck on the feeder track: sleeps at step 9, wakes on shuttle contact at step 60 -->
     <body name="spare_roller" pos="0.578 0.15 1.070" sleep="allowed">
       <joint name="spare_slide" type="slide" axis="-1 0 0" limited="false" stiffness="0" damping="1.1"/>
       <geom name="spare_sphere" type="cylinder" size="0.026 0.022" mass="0.20"
@@ -215,14 +211,14 @@
       <site name="spare_site" pos="0 0 0" size="0.01"/>
     </body>
 
-    <!-- Neat under-beam power conduit (count=12 with 2 pins = 30 flex DOFs -> total nv=61!) -->
-    <flexcomp name="power_umbilical" type="grid" count="12 1 1" spacing="0.045 0.045 0.045"
-              pos="0.68 0.13 1.89" euler="0 0 90" dim="1" radius="0.007"
-              mass="0.24" rgba="0.34 0.44 0.54 1">
+    <!-- Overhead Tool-Balancer Umbilical Cord: pinned to gantry reel (id=0) at (0.36, 0.17, 1.881)
+         and tethered into left-hand scanner collar (id=10) at (0.36, 0.17, 1.381)! -->
+    <flexcomp name="power_umbilical" type="grid" count="11 1 1" spacing="0.05 0.05 0.05"
+              pos="0.36 0.17 1.631" euler="0 90 0" dim="1" radius="0.0085"
+              mass="0.08" rgba="0.22 0.78 0.88 1">
       <contact contype="0" conaffinity="0"/>
-      <edge stiffness="55" damping="2.4"/>
+      <edge stiffness="55" damping="0.65"/>
       <pin id="0"/>
-      <pin id="11"/>
     </flexcomp>
 
     <!-- Full articulated humanoid adapted from model/humanoid/humanoid.xml -->
@@ -299,14 +295,21 @@
 
       <body name="upper_arm_left" pos="0 0.17 0.06">
         <joint name="shoulder1_left" axis="-2 1 -1" class="shoulder"/>
-        <joint name="shoulder2_left" axis="0 -1 -1" class="shoulder" stiffness="32" damping="4.5"/>
+        <joint name="shoulder2_left" axis="0 -1 -1" class="shoulder" stiffness="52" damping="5.0"/>
         <geom name="upper_arm_left_geom" fromto="0 0 0 0.16 0.16 -0.16" size="0.04"/>
         <body name="lower_arm_left" pos="0.18 0.18 -0.18">
           <joint name="elbow_left" axis="0 -1 -1" class="elbow"/>
           <geom name="lower_arm_left_geom" fromto="0.01 -0.01 0.01 0.17 -0.17 0.17" size="0.031"/>
           <body name="hand_left" pos="0.18 -0.18 0.18">
             <geom name="hand_left_geom" type="sphere" size="0.038" contype="0" conaffinity="0"/>
-            <site name="left_hand_site" pos="0 0 0" size="0.012"/>
+            <!-- Handheld inspection scanner tool gripped in the left hand, with overhead cord plugged into its top collar! -->
+            <geom name="left_scanner_body" type="cylinder" pos="0.015 0 0.002" size="0.016 0.038"
+                  rgba="0.22 0.30 0.38 1" contype="0" conaffinity="0"/>
+            <geom name="left_scanner_collar" type="cylinder" pos="0 0 0.040" size="0.013 0.010"
+                  material="clamp_mat" contype="0" conaffinity="0"/>
+            <geom name="left_scanner_lens" type="cylinder" pos="0.015 0 -0.038" size="0.014 0.005"
+                  rgba="0.25 0.92 0.55 1" contype="0" conaffinity="0"/>
+            <site name="left_hand_site" pos="0 0 0.040" size="0.010"/>
           </body>
         </body>
       </body>
@@ -321,6 +324,9 @@
   <equality>
     <connect name="torso_stabilizer" body1="workbench" body2="torso"
              anchor="-0.64 0 1.02" solref="0.025 1.0" solimp="0.92 0.99 0.002"/>
+    <!-- Physically connects the bottom end of the overhead deformable cord directly to the scanner tool in hand_left! -->
+    <connect name="tool_umbilical_tether" body1="hand_left" body2="power_umbilical_10"
+             anchor="0 0 0.040" solref="0.010 1.0" solimp="0.96 0.998 0.001"/>
   </equality>
 
   <tendon>
@@ -342,19 +348,19 @@
   <actuator>
     <!-- Stateful filterexact servos on the humanoid's manipulation arms -->
     <general name="r_shoulder1_servo" joint="shoulder1_right" dyntype="filterexact"
-             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="44" biasprm="0 -44 -5"
+             gaintype="fixed" biastype="affine" dynprm="0.04" gainprm="52" biasprm="0 -52 -5"
              ctrlrange="-1.4 1.4" ctrllimited="true"/>
     <general name="r_shoulder2_servo" joint="shoulder2_right" dyntype="filterexact"
-             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="44" biasprm="0 -44 -5"
+             gaintype="fixed" biastype="affine" dynprm="0.04" gainprm="52" biasprm="0 -52 -5"
              ctrlrange="-1.4 1.4" ctrllimited="true"/>
     <general name="r_elbow_servo" joint="elbow_right" dyntype="filterexact"
-             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="38" biasprm="0 -38 -4"
+             gaintype="fixed" biastype="affine" dynprm="0.04" gainprm="45" biasprm="0 -45 -4"
              ctrlrange="-1.6 1.2" ctrllimited="true"/>
     <general name="l_shoulder1_servo" joint="shoulder1_left" dyntype="filterexact"
-             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="36" biasprm="0 -36 -4"
+             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="42" biasprm="0 -42 -4"
              ctrlrange="-1.4 1.4" ctrllimited="true"/>
     <general name="l_elbow_servo" joint="elbow_left" dyntype="filterexact"
-             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="32" biasprm="0 -32 -4"
+             gaintype="fixed" biastype="affine" dynprm="0.05" gainprm="38" biasprm="0 -38 -4"
              ctrlrange="-1.5 1.2" ctrllimited="true"/>
 
     <!-- Posture motors on trunk and legs -->

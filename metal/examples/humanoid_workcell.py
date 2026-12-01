@@ -7,19 +7,19 @@ simulation on ``integrated_scalable_v1`` with ``PYTORCH_ENABLE_MPS_FALLBACK=0``:
 
 - Articulated humanoid (adapted from ``model/humanoid/humanoid.xml``) + workcell
   mechanisms spanning ``free``, ``ball``, ``hinge``, and ``slide`` joints plus a
-  ``mocap`` target beacon (``nv = 62 > 32`` scalable capacity & auto CSR Jacobian).
+  gantry ``mocap`` status beacon (``nv = 64 > 32`` scalable capacity & auto CSR Jacobian).
 - Passive joint/tendon springs & damping, ``gravcomp="1"`` overhead camera gimbal,
-  fixed + spatial tendons, ambient fluid drag (``density``, ``viscosity``), and
-  generalized disturbance impulses.
-- Primitives, convex ``mesh`` guide wedge, ``hfield`` relief pad, and bundled
-  ``mujoco.sdf.gear`` precision workpiece under elliptic frictional ``Newton``
-  contact + ``connect`` equality constraints.
-- Stateful ``filterexact`` arm servos + bundled ``mujoco.pid`` clamp carriage drive.
+  fixed + spatial tendons, and ambient fluid drag (``density``, ``viscosity``).
+- Primitives, convex ``mesh`` guide rail, ``hfield`` calibration pad, and bundled
+  ``mujoco.sdf.gear`` 22 cm precision workpiece cranked continuously by ``hand_right``
+  under elliptic frictional ``Newton`` contact + ``connect`` equality constraints.
+- Stateful ``filterexact`` arm servos + bundled ``mujoco.pid`` belt-driven shuttle.
 - Multi-rate ``POS``/``VEL``/``ACC`` sensors, ``16 x 12`` optical ``rangefinder``
   depth camera, IMU/wrist wrench sensors, and bundled ``mujoco.sensor.touch_grid``
   palm tactile array.
-- Native tree sleep/wake lifecycle (``spare_roller`` damps to sleep after 11 steps,
-  then wakes on mid-episode impulse) + 1D deformable ``flexcomp`` umbilical cable.
+- Native tree sleep/wake lifecycle (``spare_roller`` damps to sleep at step 9, then
+  wakes via physical shuttle contact) + 1D deformable ``flexcomp`` overhead tool-balancer
+  cord pinned to the gantry reel and tethered directly into the scanner in ``hand_left``.
 - Split-step closed-loop control (``mj_step1`` -> GPU sensor feedback -> ``mj_step2``),
   post-episode ``mj_rnePostConstraint`` / ``mj_inverse`` / ``mj_compareFwdInv``
   verification, and exact mid-episode checkpoint ``snapshot``/``restore`` replay.
@@ -74,43 +74,51 @@ def _closed_loop_commands(
       dtype=np.float32,
   )
 
-  # Smooth 2-phase right-arm cranking trajectory around the red crank handle:
-  #   Crank handle starts at world (0.402, -0.190, 1.220) on the 22 cm golden gear!
-  #   Phase 1 (0.00 -> 0.22 s): right hand positions behind crank at (0.38, -0.23, 1.225)
-  #   Phase 2 (0.22 -> 0.85 s): right hand sweeps inward (+y/+x) cranking gear ~85 deg!
-  s1 = float(np.clip(t / 0.20, 0.0, 1.0))
-  s1 = s1 * s1 * (3.0 - 2.0 * s1)
-
-  q_start = np.array([0.0, 0.0, 0.0])
-  q_engage = np.array([0.14, -0.32, -0.16])
-  q_mid = np.array([0.40, 0.04, -0.26])
-  q_end = np.array([0.44, 0.24, -0.46])
-  if t <= 0.20:
-    q_r = (1.0 - s1) * q_start + s1 * q_engage
-  elif t <= 0.52:
-    u = float(np.clip((t - 0.20) / 0.32, 0.0, 1.0))
-    u = u * u * (3.0 - 2.0 * u)
-    q_r = (1.0 - u) * q_engage + u * q_mid
+  # Closed-loop constant-height side-shaft crank-pushing controller:
+  #   1) t in [0.00, 0.09]: lower hand_right cleanly in open space behind (-28 deg) the crank shaft
+  #      so it never perches on top of the crank handle tip.
+  #   2) t >= 0.07: sweep CCW along the circular crank locus reading sensordata[gear_adr:gear_adr+3],
+  #      keeping hand_right pressed flush against the middle side shaft of gear_crank_handle
+  #      with ~3 cm of red crank handle rising visibly above hand_right through step 210!
+  th0 = -2.591427  # atan2(-0.046, -0.075)
+  if np.linalg.norm(gear_xyz[:2]) > 1e-4:
+    th_cur = float(np.arctan2(gear_xyz[1] + 0.15, gear_xyz[0] - 0.49))
+    ddeg = float(np.degrees(np.arctan2(np.sin(th_cur - th0), np.cos(th_cur - th0))))
+    if ddeg < -40.0:
+      ddeg += 360.0
   else:
-    u = float(np.clip((t - 0.52) / 0.32, 0.0, 1.0))
-    u = u * u * (3.0 - 2.0 * u)
-    q_r = (1.0 - u) * q_mid + u * q_end
+    ddeg = 0.0
 
-  reach_err_x = float(np.clip(gear_xyz[0] - 0.48, -0.06, 0.06))
-  reach_err_y = float(np.clip(gear_xyz[1] + 0.15, -0.06, 0.06))
+  s_drop = float(np.clip(t / 0.09, 0.0, 1.0))
+  s_drop = s_drop * s_drop * (3.0 - 2.0 * s_drop)
+  s_push = float(np.clip((t - 0.07) / 0.14, 0.0, 1.0))
+  s_push = s_push * s_push * (3.0 - 2.0 * s_push)
+  cmd_deg = (1.0 - s_push) * (-28.0) + s_push * float(np.clip(ddeg + 28.0, 0.0, 125.0))
 
-  # Left arm reaches smoothly over the delivered green puck (staying high & clear at z = 1.24 m!)
-  sl = float(np.clip((t - 0.16) / 0.52, 0.0, 1.0))
+  deg_grid = np.array([-28.0, 0.0, 25.0, 50.0, 75.0, 100.0, 125.0])
+  q0_grid = np.array([0.3024, 0.1783, 0.1022, 0.0667, 0.0681, 0.1007, 0.1593])
+  q1_grid = np.array([-0.0937, -0.1153, -0.0704, 0.0292, 0.1663, 0.3186, 0.4571])
+  q2_grid = np.array([-0.2032, -0.2649, -0.4044, -0.5998, -0.8252, -1.0525, -1.2406])
+  q_locus = np.array([
+      float(np.interp(cmd_deg, deg_grid, q0_grid)),
+      float(np.interp(cmd_deg, deg_grid, q1_grid)),
+      float(np.interp(cmd_deg, deg_grid, q2_grid)),
+  ])
+  q_r = s_drop * q_locus
+
+  # Left hand lowers smoothly from t=0 (z: 1.38 -> 1.26 m, keeping the 0.50m cord
+  # in a strictly monotonic, taut tool-balancer arc at every single step!)
+  sl = float(np.clip(t / 0.42, 0.0, 1.0))
   sl = sl * sl * (3.0 - 2.0 * sl)
 
   ctrl = np.zeros(model.nu, dtype=np.float32)
-  ctrl[0] = np.float32(q_r[0] - 0.15 * reach_err_x)
-  ctrl[1] = np.float32(q_r[1] + 0.15 * reach_err_y)
+  ctrl[0] = np.float32(q_r[0])
+  ctrl[1] = np.float32(q_r[1])
   ctrl[2] = np.float32(q_r[2])
-  ctrl[3] = np.float32(-0.38 * sl)
-  ctrl[4] = np.float32(0.34 * sl)
+  ctrl[3] = np.float32(-0.22 * sl)
+  ctrl[4] = np.float32(0.05 * sl)
   ctrl[5] = np.float32(0.0)
-  ctrl[6] = np.float32(0.04 * s1)
+  ctrl[6] = np.float32(0.02 * s_drop)
   ctrl[7] = np.float32(0.0)
   ctrl[8] = np.float32(-0.08)
   ctrl[9] = np.float32(-0.04)
@@ -122,7 +130,7 @@ def _closed_loop_commands(
   # then glides forward 16 cm, physically contacting & WAKING the green puck and delivering it!
   feeder_prog = float(np.clip((t - 0.05) / 0.50, 0.0, 1.0))
   feeder_prog = feeder_prog * feeder_prog * (3.0 - 2.0 * feeder_prog)
-  ctrl[14] = np.float32(0.165 * feeder_prog)
+  ctrl[14] = np.float32(0.135 * feeder_prog)
 
   qfrc = np.zeros(model.nv, dtype=np.float32)
   return ctrl, qfrc, mocap_pos
@@ -597,7 +605,7 @@ class WorkcellRecorder:
         draw.text(
             (14, 538),
             f"t={sim_t:.3f}s | max |dqpos|={dq_err:.2e} | "
-            "SDF gear + PID clamp + touch_grid + flex cable + split-step RNE",
+            "SDF gear crank + PID shuttle + tethered flex scanner + split-step RNE",
             fill=(205, 220, 238),
         )
         frames.append(canvas)
