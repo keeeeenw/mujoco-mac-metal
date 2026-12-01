@@ -6,14 +6,6 @@ Built for M-series Macs, **MuJoCo Mac Metal** brings batched, device-resident GP
 
 > Maintained by [keeeeenw](https://github.com/keeeeenw) as an open-source community backend on top of Google DeepMind's **MuJoCo 3.10.0** ([Apache-2.0](LICENSE), [attribution](metal/NOTICE)). Not an official Google DeepMind release.
 
-<p align="center">
-  <a href="metal/examples/humanoid_workcell.md">
-    <img src="metal/examples/assets/humanoid_workcell.gif" alt="Autonomous Humanoid Assembly & Inspection Workcell on Native Metal" width="88%">
-  </a>
-  <br>
-  <em>Flagship 64-DOF <strong>Humanoid Assembly &amp; Inspection Workcell</strong> on Apple Silicon Metal—the humanoid cranks a 22 cm 12-tooth SDF gear ~110° while a belt-driven PID shuttle physically wakes and feeds a workpiece down the inspection rail under a live 16×12 GPU depth camera (<code>max |dqpos| = 2.21e-6</code> vs. CPU MuJoCo).</em>
-</p>
-
 ---
 
 ## Why MuJoCo Mac Metal?
@@ -50,8 +42,8 @@ python -m pip install -e './metal[metal,test]' pillow
 # Verify native Apple GPU execution (with CPU fallback strictly disabled)
 PYTORCH_ENABLE_MPS_FALLBACK=0 mujoco-metal doctor --gpu
 
-# Run the flagship 64-DOF humanoid workcell parity & replay check on Metal
-PYTORCH_ENABLE_MPS_FALLBACK=0 mujoco-metal demo humanoid_workcell --mode metal --headless --check --steps 75
+# Run a native Metal physics & sensor parity check against CPU MuJoCo
+PYTORCH_ENABLE_MPS_FALLBACK=0 mujoco-metal demo haptic_calligraphy --mode metal --headless --steps 120 --check
 ```
 
 > **PyPI preview note:** `pip install mujoco-mac-metal` installs the earlier `0.4.0` preview snapshot (initial bounded profiles). Use the source checkout above—or build a local wheel via `python -m build metal`—for the complete `005`–`020` Metal backend and demos. Full setup and viewer instructions (`mjpython`) live in [metal/INSTALL.md](metal/INSTALL.md).
@@ -68,18 +60,9 @@ CPU remains faster at tiny batch sizes where GPU kernel launch overhead dominate
 
 ---
 
-## Flagship Showcase & Interactive Demos
+## Interactive & Visual Demos
 
-Every demo runs genuine native Metal physics verified side-by-side against CPU MuJoCo `3.10.0` (with presentation-rate OpenGL GIF capture). Browse all **33 runnable scenes** via `mujoco-metal demo --list` or in the [Complete Demo Gallery](metal/examples/demo_gallery.md).
-
-### Hero Showcase: [Humanoid Assembly & Inspection Workcell](metal/examples/humanoid_workcell.md)
-
-An articulated humanoid (`nq = 66, nv = 64, nu = 15, ntree = 16`) operates a dual-station bench—exercising every major native Metal subsystem in one closed-loop simulation:
-- **Right station — SDF gear cranking:** The humanoid reaches down with `filterexact` servos, engages the crank handle on a `22 cm` bundled `mujoco.sdf.gear` workpiece, and cranks it `~110°` under elliptic `Newton` friction while `mujoco.sensor.touch_grid` and wrist wrench sensors measure contact forces.
-- **Left station — Belt-driven PID feeder & contact wake-up:** A `mujoco.pid` linear shuttle driven along a horizontal `<spatial>` belt rail physically collides with a sleeping workpiece (`ASLEEP` → `AWAKE`), pushing it down the `mesh`-guided track beside an `hfield` calibration pad.
-- **Overhead gantry — Live GPU depth camera & deformable conduit:** A `16 × 12` GPU `rangefinder` camera images the moving arms in real time alongside a dual-pinned 1D `flexcomp` power conduit, with `2.21e-6` max `qpos` error and bitwise-exact `snapshot`/`restore` replay.
-
----
+Every demo runs genuine native Metal physics verified side-by-side against CPU MuJoCo `3.10.0` (with presentation-rate OpenGL GIF capture). Browse all runnable scenes via `mujoco-metal demo --list` or in the [Complete Demo Gallery](metal/examples/demo_gallery.md).
 
 ### Featured Demos Across the Physics Stack
 
