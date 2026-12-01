@@ -59,7 +59,7 @@ def test_humanoid_workcell_zero_visual_clipping_across_all_geoms():
   audit_data = mujoco.MjData(audit_model)
 
   scene = humanoid_workcell.HumanoidWorkcellScene(mode="cpu")
-  for step in range(76):
+  for step in range(211):
     if step > 0:
       scene.step()
     audit_data.qpos[:] = scene.actual.qpos
