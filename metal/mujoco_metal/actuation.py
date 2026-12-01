@@ -390,13 +390,16 @@ class MetalScalarMotorForce:
       raise ValueError("ctrl must be on the MPS device")
     self._check_capacity(batch)
     if world_mask is None:
-      self._dims[6:].fill_(1)
+      if getattr(self, "_dims_dirty", False):
+        self._dims[6:].fill_(1)
+        self._dims_dirty = False
     else:
       if (not isinstance(world_mask, torch.Tensor)
           or world_mask.dtype != torch.int32 or world_mask.device.type != "mps"
           or tuple(world_mask.shape) != (batch,) or not world_mask.is_contiguous()):
         raise ValueError("world_mask must be contiguous int32 MPS with shape (batch,)")
       self._dims[6:].copy_(world_mask)
+      self._dims_dirty = True
     device_ctrl = self._empty_ctrl if self.model.nu == 0 else ctrl.reshape(-1)
     if self._force is None or tuple(self._force.shape) != (batch, max(self.model.nu, 1)):
       self._force = self._torch.empty((batch, max(self.model.nu, 1)), dtype=self._torch.float32, device=self._device)
@@ -414,7 +417,7 @@ class MetalScalarMotorForce:
         self._workspace.reshape(-1),
         self._force.reshape(-1),
         threads=(batch,),
-        group_size=(1,),
+        group_size=(min(64, max(batch, 1)),),
     )
     self._last_force = self._force
     return self._workspace[:, : self.model.nv]

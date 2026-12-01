@@ -104,6 +104,7 @@ class MetalEulerIntegration:
         source = '#define MUJOCO_METAL_SOURCE_MATH_ONLY\n' + _SOURCE_MATH_SHADER.read_text() + '\n#undef MUJOCO_METAL_SOURCE_MATH_ONLY\n' + _SHADER.with_name('position_math.metal').read_text() + _SHADER.read_text()
         self._library = compile_metal_shader(source, torch)
         self._kernel = self._library.semi_implicit_euler
+        self._fast_inplace_kernel = self._library.semi_implicit_euler_inplace_fast_f32
         self._joint_type = _original013_create('_joint_type', self._device_array(self.model.jnt_type))
         self._joint_qposadr = _original013_create('_joint_qposadr', self._device_array(self.model.jnt_qposadr))
         self._joint_dofadr = _original013_create('_joint_dofadr', self._device_array(self.model.jnt_dofadr))
@@ -193,13 +194,48 @@ class MetalEulerIntegration:
             counts = awake_lists['counts']
         else:
             body_ids = dof_ids = counts = self._dummy_int
-        self._sleep_filter.fill_(int(sleep_filter))
+        if getattr(self, '_last_sleep_filter', 0) != int(sleep_filter):
+            self._sleep_filter.fill_(int(sleep_filter))
+            self._last_sleep_filter = int(sleep_filter)
         next_buffer = next_velocity.reshape(-1) if next_velocity is not None and self.nv else self._empty_input
         position_buffer = position_velocity.reshape(-1) if position_velocity is not None and self.nv else self._empty_input
         qpos_buffer = qpos.reshape(-1) if self.nq else self._empty_input
         qvel_buffer = qvel.reshape(-1) if self.nv else self._empty_input
         qacc_buffer = qacc.reshape(-1) if self.nv else self._empty_input
-        self._kernel(qpos_buffer, qvel_buffer, qacc_buffer, time, solve_status, self._joint_type, self._joint_qposadr, self._joint_dofadr, self._candidate_qpos, self._candidate_qvel, self._candidate_time, self._output_qpos, self._output_qvel, self._output_time, self._output_status, self._dims, self._dt, next_buffer, position_buffer, self._velocity_modes[mode], self._body_jntadr, self._body_jntnum, body_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, counts, self._sleep_filter, precision_words.reshape(-1) if self._precision_width else self._empty_input, self._candidate_words.reshape(-1) if self._precision_width else self._empty_input, self._output_words.reshape(-1) if self._precision_width else self._empty_input, qacc_low.reshape(-1) if self.nv else self._empty_input, override_words.reshape(-1) if self.nv else self._empty_input, threads=(batch,), group_size=(1,))
+        self._kernel(qpos_buffer, qvel_buffer, qacc_buffer, time, solve_status, self._joint_type, self._joint_qposadr, self._joint_dofadr, self._candidate_qpos, self._candidate_qvel, self._candidate_time, self._output_qpos, self._output_qvel, self._output_time, self._output_status, self._dims, self._dt, next_buffer, position_buffer, self._velocity_modes[mode], self._body_jntadr, self._body_jntnum, body_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, counts, self._sleep_filter, precision_words.reshape(-1) if self._precision_width else self._empty_input, self._candidate_words.reshape(-1) if self._precision_width else self._empty_input, self._output_words.reshape(-1) if self._precision_width else self._empty_input, qacc_low.reshape(-1) if self.nv else self._empty_input, override_words.reshape(-1) if self.nv else self._empty_input, threads=(batch,), group_size=(min(64, max(batch, 1)),))
         qpos_output = self._output_qpos[:batch * self.nq].reshape(batch, self.nq)
         qvel_output = self._output_qvel[:batch * self.nv].reshape(batch, self.nv)
         return (qpos_output, qvel_output, self._output_time, self._output_status)
+
+    def run_fast_inplace_device(self, qpos, qvel, integration_acc, report_acc, qacc_state, qacc_warmstart, time, status, *, next_velocity=None, position_velocity=None):
+        """Hardware-float32 in-place semi-implicit Euler commit for fast_math stepping."""
+        batch = self.batch_size
+        mode = int(next_velocity is not None) + 2 * int(position_velocity is not None)
+        next_buf = next_velocity.reshape(-1) if (next_velocity is not None and self.nv) else self._empty_input
+        pos_buf = position_velocity.reshape(-1) if (position_velocity is not None and self.nv) else self._empty_input
+        qpos_buf = qpos.reshape(-1) if self.nq else self._empty_input
+        qvel_buf = qvel.reshape(-1) if self.nv else self._empty_input
+        iacc_buf = integration_acc.reshape(-1) if self.nv else self._empty_input
+        racc_buf = report_acc.reshape(-1) if self.nv else self._empty_input
+        qacc_buf = qacc_state.reshape(-1) if self.nv else self._empty_input
+        warm_buf = qacc_warmstart.reshape(-1) if self.nv else self._empty_input
+        self._fast_inplace_kernel(
+            qpos_buf,
+            qvel_buf,
+            iacc_buf,
+            racc_buf,
+            qacc_buf,
+            warm_buf,
+            time,
+            status,
+            self._joint_type,
+            self._joint_qposadr,
+            self._joint_dofadr,
+            next_buf,
+            pos_buf,
+            self._dims,
+            self._dt,
+            mode,
+            threads=(batch,),
+            group_size=(min(64, max(batch, 1)),),
+        )

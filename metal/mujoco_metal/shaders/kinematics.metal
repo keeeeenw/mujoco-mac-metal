@@ -395,3 +395,232 @@ kernel void forward_kinematics(
   }
   auxiliary[valid_offset+world] = 1.0f;
 }
+
+inline float4 fk_qnorm_f32(float4 q) {
+  float n2 = dot(q, q);
+  if (n2 < 1e-30f) return float4(1.0f, 0.0f, 0.0f, 0.0f);
+  if (abs(n2 - 1.0f) <= 2e-7f) return q;
+  return q * rsqrt(n2);
+}
+
+inline void fk_store_mat9_f32(device float* dst, uint offset, float4 q) {
+  if (q.x == 1.0f && q.y == 0.0f && q.z == 0.0f && q.w == 0.0f) {
+    dst[offset + 0] = 1.0f; dst[offset + 1] = 0.0f; dst[offset + 2] = 0.0f;
+    dst[offset + 3] = 0.0f; dst[offset + 4] = 1.0f; dst[offset + 5] = 0.0f;
+    dst[offset + 6] = 0.0f; dst[offset + 7] = 0.0f; dst[offset + 8] = 1.0f;
+    return;
+  }
+  float q00 = q.x * q.x, q01 = q.x * q.y, q02 = q.x * q.z, q03 = q.x * q.w;
+  float q11 = q.y * q.y, q12 = q.y * q.z, q13 = q.y * q.w;
+  float q22 = q.z * q.z, q23 = q.z * q.w, q33 = q.w * q.w;
+  dst[offset + 0] = (q00 + q11) - (q22 + q33);
+  dst[offset + 1] = 2.0f * (q12 - q03);
+  dst[offset + 2] = 2.0f * (q13 + q02);
+  dst[offset + 3] = 2.0f * (q12 + q03);
+  dst[offset + 4] = (q00 + q22) - (q11 + q33);
+  dst[offset + 5] = 2.0f * (q23 - q01);
+  dst[offset + 6] = 2.0f * (q13 - q02);
+  dst[offset + 7] = 2.0f * (q23 + q01);
+  dst[offset + 8] = (q00 + q33) - (q11 + q22);
+}
+
+// Fast hardware float32 forward kinematics for RL throughput mode (fast_math=True).
+kernel void forward_kinematics_fast_f32(
+    device const int* static_int [[buffer(0)]],
+    device const float* static_float [[buffer(1)]],
+    device const float* qpos [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    device const float* auxiliary [[buffer(4)]],
+    constant uint* dims [[buffer(5)]],
+    device const float* mocap_pos [[buffer(6)]],
+    device const float* mocap_quat [[buffer(7)]],
+    uint world [[thread_position_in_grid]]) {
+  uint nq = dims[0], nbody = dims[1], njnt = dims[2];
+  uint ngeom = dims[3], nsite = dims[4], batch = dims[5];
+  uint nmocap = dims[6];
+  if (world >= batch) return;
+
+  device const int* parent = static_int + dims[12];
+  device const int* jnt_type = static_int + dims[13];
+  device const int* jnt_qposadr = static_int + dims[14];
+  device const int* jnt_bodyid = static_int + dims[15];
+  device const int* body_sameframe = static_int + dims[16];
+  device const int* geom_bodyid = static_int + dims[17];
+  device const int* geom_sameframe = static_int + dims[18];
+  device const int* site_bodyid = static_int + dims[19];
+  device const int* site_sameframe = static_int + dims[20];
+
+  device const float* body_pos = static_float + dims[21];
+  device const float* body_quat = static_float + dims[22];
+  device const float* jnt_pos = static_float + dims[23];
+  device const float* jnt_axis = static_float + dims[24];
+  device const float* qpos0 = static_float + dims[25];
+  device const float* geom_pos = static_float + dims[26];
+  device const float* geom_quat = static_float + dims[27];
+  device const float* site_pos = static_float + dims[28];
+  device const float* site_quat = static_float + dims[29];
+  device const float* body_ipos = static_float + dims[30];
+  device const float* body_iquat = static_float + dims[31];
+
+  device float* xpos = output + dims[32];
+  device float* xquat = output + dims[35];
+  device float* geom_xpos = output + dims[38];
+  device float* geom_xquat = output + dims[41];
+  device float* geom_xmat = output + dims[44];
+  device float* site_xpos = output + dims[47];
+  device float* site_xquat = output + dims[50];
+  device float* inertial_xpos = output + dims[53];
+  device float* inertial_xquat = output + dims[56];
+  device float* joint_anchor = output + dims[59];
+  device float* joint_axis = output + dims[60];
+
+  uint mocap_values = nmocap ? batch * nmocap * 7 : 1;
+  uint mocap_id_offset = mocap_values + nbody;
+
+  uint qbase = world * nq;
+  uint posebase = world * nbody;
+  store3(xpos, posebase * 3, float3(0.0f));
+  store4(xquat, posebase * 4, float4(1.0f, 0.0f, 0.0f, 0.0f));
+
+  uint j_cursor = 0;
+  for (uint b = 1; b < nbody; ++b) {
+    uint p = uint(parent[b]);
+    float4 parent_q = load4(xquat, (posebase + p) * 4);
+    float3 parent_pos = load3(xpos, (posebase + p) * 3);
+    float3 pos = parent_pos + qrot(parent_q, load3(body_pos, b * 3));
+    float4 quat = qmul(parent_q, load4(body_quat, b * 4));
+    if (nmocap > 0) {
+      int mid = int(auxiliary[mocap_id_offset + b]);
+      if (mid >= 0 && uint(mid) < nmocap) {
+        uint mbase = world * nmocap + uint(mid);
+        float3 mpos = load3(mocap_pos, mbase * 3);
+        float4 mquat = fk_qnorm_f32(load4(mocap_quat, mbase * 4));
+        pos = parent_pos + qrot(parent_q, mpos);
+        quat = qmul(parent_q, mquat);
+      }
+    }
+    // Joints are ordered by body in MuJoCo models, but support arbitrary order safely.
+    while (j_cursor < njnt && uint(jnt_bodyid[j_cursor]) < b) {
+      ++j_cursor;
+    }
+    if (j_cursor < njnt && uint(jnt_bodyid[j_cursor]) == b) {
+      for (; j_cursor < njnt && uint(jnt_bodyid[j_cursor]) == b; ++j_cursor) {
+        uint j = j_cursor;
+        int typ = jnt_type[j];
+        uint qa = qbase + uint(jnt_qposadr[j]);
+        float3 joint_local = load3(jnt_pos, j * 3);
+        float3 axis_local = load3(jnt_axis, j * 3);
+        float3 anchor = pos + qrot(quat, joint_local);
+        float3 axis = qrot(quat, axis_local);
+        store3(joint_anchor, (world * njnt + j) * 3, anchor);
+        store3(joint_axis, (world * njnt + j) * 3, axis);
+        if (typ == 0) {
+          pos = load3(qpos, qa);
+          quat = fk_qnorm_f32(load4(qpos, qa + 3));
+          store3(joint_anchor, (world * njnt + j) * 3, pos);
+          store3(joint_axis, (world * njnt + j) * 3, axis_local);
+        } else if (typ == 1) {
+          quat = qmul(quat, fk_qnorm_f32(load4(qpos, qa)));
+          pos = anchor - qrot(quat, joint_local);
+        } else if (typ == 2) {
+          float delta = qpos[qa] - qpos0[jnt_qposadr[j]];
+          pos = fma(axis, float3(delta), pos);
+        } else if (typ == 3) {
+          float half_angle = 0.5f * (qpos[qa] - qpos0[jnt_qposadr[j]]);
+          float s = sin(half_angle);
+          float c = cos(half_angle);
+          float4 local_rot = float4(c, axis_local * s);
+          quat = qmul(quat, local_rot);
+          pos = anchor - qrot(quat, joint_local);
+        }
+      }
+    }
+    quat = fk_qnorm_f32(quat);
+    store3(xpos, (posebase + b) * 3, pos);
+    store4(xquat, (posebase + b) * 4, quat);
+  }
+
+  for (uint b = 0; b < nbody; ++b) {
+    uint boff = (posebase + b) * 4, poff = (posebase + b) * 3;
+    float4 bq = load4(xquat, boff);
+    float3 bp = load3(xpos, poff);
+    float3 local = load3(body_ipos, b * 3);
+    int sf = body_sameframe[b];
+    float4 iq;
+    float3 ip;
+    if (sf == 1) {
+      iq = bq;
+      ip = bp;
+    } else if (sf == 3) {
+      iq = bq;
+      ip = bp + qrot(bq, local);
+    } else {
+      iq = fk_qnorm_f32(qmul(bq, load4(body_iquat, b * 4)));
+      ip = bp + qrot(bq, local);
+    }
+    store3(inertial_xpos, poff, ip);
+    store4(inertial_xquat, boff, iq);
+  }
+
+  for (uint g = 0; g < ngeom; ++g) {
+    uint b = uint(geom_bodyid[g]);
+    float4 bq = load4(xquat, (posebase + b) * 4);
+    float3 bp = load3(xpos, (posebase + b) * 3);
+    float3 ip = load3(inertial_xpos, (posebase + b) * 3);
+    float4 iq = load4(inertial_xquat, (posebase + b) * 4);
+    float3 local = load3(geom_pos, g * 3);
+    int sf = geom_sameframe[g];
+    float3 gp;
+    float4 gq;
+    if (sf == 1) {
+      gp = bp;
+      gq = bq;
+    } else if (sf == 2) {
+      gp = ip;
+      gq = iq;
+    } else if (sf == 4) {
+      gp = bp + qrot(bq, local);
+      gq = iq;
+    } else if (sf == 3) {
+      gp = bp + qrot(bq, local);
+      gq = bq;
+    } else {
+      gp = bp + qrot(bq, local);
+      gq = fk_qnorm_f32(qmul(bq, load4(geom_quat, g * 4)));
+    }
+    store3(geom_xpos, (world * ngeom + g) * 3, gp);
+    store4(geom_xquat, (world * ngeom + g) * 4, gq);
+    float4 mq = (sf == 3) ? bq : ((sf == 4) ? iq : gq);
+    fk_store_mat9_f32(geom_xmat, (world * ngeom + g) * 9, mq);
+  }
+
+  for (uint s = 0; s < nsite; ++s) {
+    uint b = uint(site_bodyid[s]);
+    float4 bq = load4(xquat, (posebase + b) * 4);
+    float3 bp = load3(xpos, (posebase + b) * 3);
+    float3 ip = load3(inertial_xpos, (posebase + b) * 3);
+    float4 iq = load4(inertial_xquat, (posebase + b) * 4);
+    float3 local = load3(site_pos, s * 3);
+    int sf = site_sameframe[s];
+    float3 sp;
+    float4 sq;
+    if (sf == 1) {
+      sp = bp;
+      sq = bq;
+    } else if (sf == 2) {
+      sp = ip;
+      sq = iq;
+    } else if (sf == 4) {
+      sp = bp + qrot(bq, local);
+      sq = iq;
+    } else if (sf == 3) {
+      sp = bp + qrot(bq, local);
+      sq = bq;
+    } else {
+      sp = bp + qrot(bq, local);
+      sq = fk_qnorm_f32(qmul(bq, load4(site_quat, s * 4)));
+    }
+    store3(site_xpos, (world * nsite + s) * 3, sp);
+    store4(site_xquat, (world * nsite + s) * 4, sq);
+  }
+}

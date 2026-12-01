@@ -582,14 +582,18 @@ kernel void equality_assembly(
   // Equality assembly shares the constraint stage's recovery predicate.
   // Return before clearing J, aref residuals, or any retained healthy row.
   if (mask_offset < 0 || dims[mask_offset + int(world)] == 0) return;
-  device float* dbg = workspace_debug + int(world) * max(dims[21], nr * nr + 7 * nr);
-  device float* solver_scratch = dbg + nr * nr + 7 * nr;
-  device float* pair_tail = solver_scratch + dims[solver_metadata + 15];
+  bool compact_debug = (dims[7] & 1024) != 0;
+  int row_plane_base = compact_debug ? 0 : nr * nr;
+  device float* dbg = workspace_debug + int(world) * max(dims[21], row_plane_base + 7 * nr);
+  device float* solver_scratch = dbg + row_plane_base + 7 * nr;
+  device float* pair_tail = compact_debug ? nullptr : (solver_scratch + dims[solver_metadata + 15]);
   // The third row-vector in the paired tail is the immutable low word of
   // aref; the first two are residual-low and force-low solver state.
-  device float* aref_low = pair_tail + 8 * max(nv, 1) + 2 * max(nr, 1);
-  device float* regularizer_low = aref_low + max(nr, 1) + nv * nr;
-  for (int row = 0; row < nr; ++row) aref_low[row] = 0.0f;
+  device float* aref_low = compact_debug ? nullptr : (pair_tail + 8 * max(nv, 1) + 2 * max(nr, 1));
+  device float* regularizer_low = compact_debug ? nullptr : (aref_low + max(nr, 1) + nv * nr);
+  if (!compact_debug) {
+    for (int row = 0; row < nr; ++row) aref_low[row] = 0.0f;
+  }
   if (neq == 0 || n_eq_rows == 0) return;
 
   float timestep = params[0];
@@ -610,7 +614,7 @@ kernel void equality_assembly(
   } else {
     for (int row = 0; row < n_eq_rows; ++row) ccj_zero_row(J_world, row, nv);
   }
-  device float* eq_scratch = dbg + dims[solver_metadata + 6];
+  device float* eq_scratch = compact_debug ? solver_scratch : (dbg + dims[solver_metadata + 6]);
   device float* Jp1 = eq_scratch;
   device float* Jr1 = Jp1 + 3 * max(nv, 1);
   device float* Jp2 = Jr1 + 3 * max(nv, 1);
@@ -635,9 +639,9 @@ kernel void equality_assembly(
         int row = rowadr + k;
         if (row < 0 || row >= nr) continue;
         ccj_zero_row(J_world, row, nv);
-        dbg[nr * nr + row] = 0.0f;
-        dbg[nr * nr + nr + row] = 0.0f;
-        dbg[nr * nr + 2 * nr + row] = 0.0f;
+        dbg[row_plane_base + row] = 0.0f;
+        dbg[row_plane_base + nr + row] = 0.0f;
+        dbg[row_plane_base + 2 * nr + row] = 0.0f;
       }
       continue;
     }
@@ -646,9 +650,9 @@ kernel void equality_assembly(
         int row = rowadr + k;
         if (row < 0 || row >= nr) continue;
         ccj_zero_row(J_world, row, nv);
-        dbg[nr * nr + row] = 0.0f;
-        dbg[nr * nr + nr + row] = 0.0f;
-        dbg[nr * nr + 2 * nr + row] = 0.0f;
+        dbg[row_plane_base + row] = 0.0f;
+        dbg[row_plane_base + nr + row] = 0.0f;
+        dbg[row_plane_base + 2 * nr + row] = 0.0f;
       }
       continue;
     }
@@ -661,9 +665,9 @@ kernel void equality_assembly(
         for (int k = 0; k < 1; ++k) {
           int row = rowadr + k;
           ccj_zero_row(J_world, row, nv);
-          dbg[nr * nr + row] = 0.0f;
-          dbg[nr * nr + nr + row] = 0.0f;
-          dbg[nr * nr + 2 * nr + row] = 0.0f;
+          dbg[row_plane_base + row] = 0.0f;
+          dbg[row_plane_base + nr + row] = 0.0f;
+          dbg[row_plane_base + 2 * nr + row] = 0.0f;
         }
         continue;
       }
@@ -721,11 +725,11 @@ kernel void equality_assembly(
       EqFloatPair ar_pair = eq_aref_pair(eq_sol, e, pos_pair,
           vel_pair, imp_pair, 0.0f, refsafe, timestep);
       float ar = ar_pair.hi;
-      dbg[nr * nr + row] = R;
-      regularizer_low[row] = R_pair.lo;
-      dbg[nr * nr + nr + row] = ar;
-      dbg[nr * nr + 2 * nr + row] = imp;
-      aref_low[row] = ar_pair.lo;
+      dbg[row_plane_base + row] = R;
+      if (!compact_debug) regularizer_low[row] = R_pair.lo;
+      dbg[row_plane_base + nr + row] = ar;
+      dbg[row_plane_base + 2 * nr + row] = imp;
+      if (!compact_debug) aref_low[row] = ar_pair.lo;
     } else if (typ == 0) {
       // Connect (3 rows): body-body, body-world, site-site.
       int o1 = eq_obj[e * 2];
@@ -823,11 +827,11 @@ kernel void equality_assembly(
           float j2v = k == 0 ? Jp2[0 * nv + i] : (k == 1 ? Jp2[1 * nv + i] : Jp2[2 * nv + i]);
           ccj_set(J_world, row, i, j1v - j2v, nv);
         }
-        dbg[nr * nr + row] = R;
-        regularizer_low[row] = R_pair.lo;
-        dbg[nr * nr + nr + row] = ar;
-        dbg[nr * nr + 2 * nr + row] = imp;
-        aref_low[row] = ar_pair.lo;
+        dbg[row_plane_base + row] = R;
+        if (!compact_debug) regularizer_low[row] = R_pair.lo;
+        dbg[row_plane_base + nr + row] = ar;
+        dbg[row_plane_base + 2 * nr + row] = imp;
+        if (!compact_debug) aref_low[row] = ar_pair.lo;
       }
     } else {
       // Weld (6 rows): translational (3) + rotational (3) with pinned
@@ -962,11 +966,11 @@ kernel void equality_assembly(
           float b_ = k == 0 ? Jp2[0 * nv + i] : (k == 1 ? Jp2[1 * nv + i] : Jp2[2 * nv + i]);
           ccj_set(J_world, row, i, a - b_, nv);
         }
-        dbg[nr * nr + row] = R_t;
-        regularizer_low[row] = R_t_pair.lo;
-        dbg[nr * nr + nr + row] = ar;
-        dbg[nr * nr + 2 * nr + row] = degenerate ? 0.0f : imp;
-        aref_low[row] = ar_pair.lo;
+        dbg[row_plane_base + row] = R_t;
+        if (!compact_debug) regularizer_low[row] = R_t_pair.lo;
+        dbg[row_plane_base + nr + row] = ar;
+        dbg[row_plane_base + 2 * nr + row] = degenerate ? 0.0f : imp;
+        if (!compact_debug) aref_low[row] = ar_pair.lo;
       }
       // Exact three-term rotational Jdot is applied in the follow-up pass.
       float3 rot_corr = float3(0.0f);
@@ -990,11 +994,11 @@ kernel void equality_assembly(
           ccj_set(J_world, row, i,
               k == 0 ? jrot.x : (k == 1 ? jrot.y : jrot.z), nv);
         }
-        dbg[nr * nr + row] = R_r;
-        regularizer_low[row] = R_r_pair.lo;
-        dbg[nr * nr + nr + row] = ar;
-        dbg[nr * nr + 2 * nr + row] = degenerate ? 0.0f : imp;
-        aref_low[row] = ar_pair.lo;
+        dbg[row_plane_base + row] = R_r;
+        if (!compact_debug) regularizer_low[row] = R_r_pair.lo;
+        dbg[row_plane_base + nr + row] = ar;
+        dbg[row_plane_base + 2 * nr + row] = degenerate ? 0.0f : imp;
+        if (!compact_debug) aref_low[row] = ar_pair.lo;
       }
     }
   }
@@ -1015,12 +1019,12 @@ kernel void equality_assembly(
     for (int k = 0; k < span; ++k) {
       int row = rowadr + k;
       if (row < 0 || row >= nr) continue;
-      float R = dbg[nr * nr + row];
-      float ar = dbg[nr * nr + nr + row];
+      float R = dbg[row_plane_base + row];
+      float ar = dbg[row_plane_base + nr + row];
       bool row_enabled = eq_enabled && (R > 0.0f || abs(ar) > 0.0f);
-      dbg[nr * nr + 4 * nr + row] = row_enabled ? -INFINITY : 0.0f;
-      dbg[nr * nr + 5 * nr + row] = row_enabled ? INFINITY : 0.0f;
-      dbg[nr * nr + 6 * nr + row] = row_enabled ? 1.0f : 0.0f;
+      dbg[row_plane_base + 4 * nr + row] = row_enabled ? -INFINITY : 0.0f;
+      dbg[row_plane_base + 5 * nr + row] = row_enabled ? INFINITY : 0.0f;
+      dbg[row_plane_base + 6 * nr + row] = row_enabled ? 1.0f : 0.0f;
     }
   }
 }

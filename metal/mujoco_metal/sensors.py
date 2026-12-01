@@ -1273,20 +1273,38 @@ class SensorProgram:
             return
         runtime = self._s_subtree_runtime[self._sensor_awake_offset:self._sensor_awake_offset + batch * ns]
         if self._sensor_awake_mask is None:
-            runtime.fill_(1.0)
+            if not getattr(self, '_awake_runtime_all_ones', False):
+                runtime.fill_(1.0)
+                self._awake_runtime_all_ones = True
         else:
             runtime.copy_(self._sensor_awake_mask.reshape(-1))
+            self._awake_runtime_all_ones = False
 
     def _set_world_mask(self, world_mask):
         """Set the row predicate shared by native sensor-stage kernels."""
         if world_mask is None:
-            self._world_mask.fill_(1)
+            if getattr(self, '_world_mask_dirty', True):
+                self._world_mask.fill_(1)
+                self._world_mask_dirty = False
             return
         if not isinstance(world_mask, self._torch.Tensor) or world_mask.device.type != 'mps' or world_mask.dtype not in (self._torch.int32, self._torch.bool) or (tuple(world_mask.shape) != (self.batch_size,)) or (not world_mask.is_contiguous()):
             raise ValueError('world_mask must be contiguous MPS int32 [batch]')
         self._world_mask.copy_(world_mask)
+        self._world_mask_dirty = True
 
-    def run_device(self, qpos, qvel, time, poses, *, stages=(_POS, _VEL), sensordata=None, world_mask=None):
+    def _get_fast_stage_mask(self, stage_mask_bits: int):
+        cache = getattr(self, '_fast_stage_masks', None)
+        if cache is None:
+            cache = {}
+            self._fast_stage_masks = cache
+        m = cache.get(int(stage_mask_bits))
+        if m is None:
+            m = self._torch.ones(1 + self._sensor_mask_words + self.batch_size, dtype=self._torch.int32, device=self._device)
+            m[0] = int(stage_mask_bits)
+            cache[int(stage_mask_bits)] = m
+        return m
+
+    def run_device(self, qpos, qvel, time, poses, *, stages=(_POS, _VEL), sensordata=None, world_mask=None, fast_math=False):
         """Update selected sensor stages and return borrowed device sensordata.
 
     ``poses`` is the device-output mapping from MetalKinematics.run_device.
@@ -1294,6 +1312,21 @@ class SensorProgram:
     stages, matching MuJoCo's per-stage in-place updates.
     """
         torch, d = (self._torch, self.descriptor)
+        if fast_math and world_mask is None and self._sensor_awake_mask is None:
+            if self._needs_velocity:
+                cvel, root_com = (poses['cvel'].reshape(-1), poses['root_com'].reshape(-1))
+            else:
+                zc = getattr(self, '_fast_zero_cvel', None)
+                if zc is None:
+                    zc = torch.zeros(1, dtype=torch.float32, device=self._device)
+                    self._fast_zero_cvel = zc
+                cvel = root_com = zc
+            target = self._output if sensordata is None else sensordata
+            stage_mask_bits = sum((1 << int(s) for s in stages)) if stages else 0
+            smask = self._get_fast_stage_mask(stage_mask_bits)
+            n_threads = self.batch_size * max(d.nsensor, 1)
+            self._kernel(qpos, qvel, time, poses['body_pos'], poses['body_quat'], poses['inertial_pos'], poses['inertial_quat'], poses['geom_pos'], poses['geom_quat'], poses['site_pos'], poses['site_quat'], cvel, root_com, *(self._meta[n] for n in _KERNEL_METADATA), self._dims, target, smask, threads=(n_threads,), group_size=(min(64, max(n_threads, 1)),))
+            return target
         if any((t.device.type != 'mps' for t in (qpos, qvel, time))):
             raise ValueError('qpos, qvel, and time must be MPS tensors')
         for name, tensor in (('qpos', qpos), ('qvel', qvel), ('time', time)):
@@ -1330,10 +1363,11 @@ class SensorProgram:
             raise ValueError('invalid sensor stage mask')
         self._stage_mask[0].fill_(stage_mask)
         self._set_world_mask(world_mask)
-        self._kernel(qpos, qvel, time, poses['body_pos'], poses['body_quat'], poses['inertial_pos'], poses['inertial_quat'], poses['geom_pos'], poses['geom_quat'], poses['site_pos'], poses['site_quat'], cvel, root_com, *(self._meta[n] for n in _KERNEL_METADATA), self._dims, self._output, self._stage_mask, threads=(self.batch_size * max(d.nsensor, 1),), group_size=(1,))
+        n_threads = self.batch_size * max(d.nsensor, 1)
+        self._kernel(qpos, qvel, time, poses['body_pos'], poses['body_quat'], poses['inertial_pos'], poses['inertial_quat'], poses['geom_pos'], poses['geom_quat'], poses['site_pos'], poses['site_quat'], cvel, root_com, *(self._meta[n] for n in _KERNEL_METADATA), self._dims, self._output, self._stage_mask, threads=(n_threads,), group_size=(min(64, max(n_threads, 1)),))
         return self._output
 
-    def run_state_device(self, qpos, qvel, poses, *, mass_matrix=None, mass_qvel=None, ten_spa_len=None, ten_spa_vel=None, act_dyn_len=None, act_dyn_vel=None, act_kind=0, out=None, stages=(_POS, _VEL), world_mask=None):
+    def run_state_device(self, qpos, qvel, poses, *, mass_matrix=None, mass_qvel=None, ten_spa_len=None, ten_spa_vel=None, act_dyn_len=None, act_dyn_vel=None, act_kind=0, out=None, stages=(_POS, _VEL), world_mask=None, fast_math=False):
         """Evaluate tendon/actuator/limit/subtree/insidesite/energy/magnetometer
     families on MPS and return borrowed device sensordata.
 
@@ -1390,15 +1424,42 @@ class SensorProgram:
         if any((s not in (_POS, _VEL, _ACC) for s in stages)) or len(set(stages)) != len(stages):
             raise ValueError('stages must contain unique stage ids')
         mask = sum((1 << s for s in stages))
-        self._stage_mask[0].fill_(int(mask))
-        self._set_world_mask(world_mask)
-        sdims = torch.tensor([d.nsensor, d.nsensordata, d.nq, d.nv, d.njnt, d.nbody, d.ngeom, d.nsite, b, d.disableflags, d.ntendon, d.nu, int(act_kind), 1 if has_ke else 0, 1 if has_mass_product else 0] + [1] * b, dtype=torch.int32, device=self._device)
-        if world_mask is not None:
-            sdims[15:].copy_(world_mask)
+        if not (fast_math and world_mask is None):
+            self._stage_mask[0].fill_(int(mask))
+            self._set_world_mask(world_mask)
+        sdims_key = (b, int(act_kind), 1 if has_ke else 0, 1 if has_mass_product else 0)
+        if fast_math and world_mask is None:
+            cache = getattr(self, '_fast_sdims_cache', None)
+            if cache is None:
+                cache = {}
+                self._fast_sdims_cache = cache
+            sdims = cache.get(sdims_key)
+            if sdims is None:
+                sdims = torch.tensor([d.nsensor, d.nsensordata, d.nq, d.nv, d.njnt, d.nbody, d.ngeom, d.nsite, b, d.disableflags, d.ntendon, d.nu, int(act_kind), 1 if has_ke else 0, 1 if has_mass_product else 0] + [1] * b, dtype=torch.int32, device=self._device)
+                cache[sdims_key] = sdims
+            if getattr(self, '_last_subtree_mask', None) != int(mask):
+                self._s_subtree_runtime[0:1].fill_(int(mask))
+                self._last_subtree_mask = int(mask)
+            has_subtree = getattr(self, '_fast_has_subtree_sensors', None)
+            if has_subtree is None:
+                has_subtree = bool(np.any(np.isin(d.sensor_type, (35, 36, 37, 38))))
+                self._fast_has_subtree_sensors = has_subtree
+            if has_subtree:
+                self._s_subtree_kernel(poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), self._s_massub.reshape(-1), self._s_body_tree.reshape(-1), sdims, self._s_subtree_runtime, threads=(b,), group_size=(min(64, max(b, 1)),))
+            self._sync_sensor_awake_runtime()
+            n_threads = b * max(d.nsensor, 1)
+            self._s_state_kernel(qpos.reshape(-1) if d.nq else self._s_dummy, qvel.reshape(-1) if d.nv else self._s_dummy, poses['body_pos'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['body_quat'].reshape(-1), poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), mm, self._s_ten_fix_lmap.reshape(-1), self._s_ten_fix_mmap.reshape(-1), ten_l, ten_v, self._s_act_stat_lmap.reshape(-1), self._s_act_stat_mmap.reshape(-1), act_l, act_v, self._s_meta.reshape(-1), poses['geom_pos'].reshape(-1) if d.ngeom else self._s_dummy, self._s_jnt_meta.reshape(-1), self._s_jnt_lim.reshape(-1), self._s_ten_lim.reshape(-1), self._s_massub.reshape(-1), self._s_body_tree.reshape(-1), self._s_site_geom.reshape(-1), self._s_econst, sdims, dest.reshape(-1), self._s_subtree_runtime, threads=(n_threads,), group_size=(min(64, max(n_threads, 1)),))
+            return dest
+        else:
+            sdims = torch.tensor([d.nsensor, d.nsensordata, d.nq, d.nv, d.njnt, d.nbody, d.ngeom, d.nsite, b, d.disableflags, d.ntendon, d.nu, int(act_kind), 1 if has_ke else 0, 1 if has_mass_product else 0] + [1] * b, dtype=torch.int32, device=self._device)
+            if world_mask is not None:
+                sdims[15:].copy_(world_mask)
+            self._last_subtree_mask = None
         self._s_subtree_runtime[0:1].fill_(int(mask))
-        self._s_subtree_kernel(poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), self._s_massub.reshape(-1), self._s_body_tree.reshape(-1), sdims, self._s_subtree_runtime, threads=(b,), group_size=(1,))
+        self._s_subtree_kernel(poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), self._s_massub.reshape(-1), self._s_body_tree.reshape(-1), sdims, self._s_subtree_runtime, threads=(b,), group_size=(min(64, max(b, 1)),))
         self._sync_sensor_awake_runtime()
-        self._s_state_kernel(qpos.reshape(-1) if d.nq else self._s_dummy, qvel.reshape(-1) if d.nv else self._s_dummy, poses['body_pos'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['body_quat'].reshape(-1), poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), mm, self._s_ten_fix_lmap.reshape(-1), self._s_ten_fix_mmap.reshape(-1), ten_l, ten_v, self._s_act_stat_lmap.reshape(-1), self._s_act_stat_mmap.reshape(-1), act_l, act_v, self._s_meta.reshape(-1), poses['geom_pos'].reshape(-1) if d.ngeom else self._s_dummy, self._s_jnt_meta.reshape(-1), self._s_jnt_lim.reshape(-1), self._s_ten_lim.reshape(-1), self._s_massub.reshape(-1), self._s_body_tree.reshape(-1), self._s_site_geom.reshape(-1), self._s_econst, sdims, dest.reshape(-1), self._s_subtree_runtime, threads=(b * max(d.nsensor, 1),), group_size=(1,))
+        n_threads = b * max(d.nsensor, 1)
+        self._s_state_kernel(qpos.reshape(-1) if d.nq else self._s_dummy, qvel.reshape(-1) if d.nv else self._s_dummy, poses['body_pos'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['body_quat'].reshape(-1), poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), mm, self._s_ten_fix_lmap.reshape(-1), self._s_ten_fix_mmap.reshape(-1), ten_l, ten_v, self._s_act_stat_lmap.reshape(-1), self._s_act_stat_mmap.reshape(-1), act_l, act_v, self._s_meta.reshape(-1), poses['geom_pos'].reshape(-1) if d.ngeom else self._s_dummy, self._s_jnt_meta.reshape(-1), self._s_jnt_lim.reshape(-1), self._s_ten_lim.reshape(-1), self._s_massub.reshape(-1), self._s_body_tree.reshape(-1), self._s_site_geom.reshape(-1), self._s_econst, sdims, dest.reshape(-1), self._s_subtree_runtime, threads=(n_threads,), group_size=(min(64, max(n_threads, 1)),))
         return dest
 
     def _build_rne_constants(self, model, *, _original013_created=None, _original013_owner='_sensors'):
@@ -1451,6 +1512,7 @@ class SensorProgram:
         self._rne_lib = compile_metal_shader((_Path(__file__).parent / 'shaders' / 'sensors_rne.metal').read_text(), torch)
         self._rne_assemble = self._rne_lib.assemble_cfrc_ext
         self._rne_post = self._rne_lib.rne_post
+        self._rne_cacc_fast = self._rne_lib.rne_cacc_only_fast_f32
         self._rne_acc = self._rne_lib.evaluate_acc_sensors
         b = self.batch_size
         nb = self.descriptor.nbody
@@ -1634,14 +1696,14 @@ class SensorProgram:
             raise ValueError('tactile octree resources must share one device')
         return (info, field, int(field.numel()))
 
-    def run_contact_device(self, poses, contact, out=None, *, world_mask=None):
+    def run_contact_device(self, poses, contact, out=None, *, world_mask=None, fast_math=False):
         """Evaluate CONTACT sensors from contiguous canonical contact records.
 
     Record layout follows contact_precision.RECORD_WORDS; old packed layouts
     are rejected before any output write or spatial scratch allocation.
     """
         torch, d, b = (self._torch, self.descriptor, self.batch_size)
-        if contact is not None:
+        if not fast_math and contact is not None:
             from mujoco_metal.contact_precision import RECORD_WORDS
             if not isinstance(contact, dict):
                 raise ValueError('contact must be a mapping of canonical device views')
@@ -1662,16 +1724,25 @@ class SensorProgram:
                 if not isinstance(value, torch.Tensor) or value.device.type != 'mps' or value.dtype != dtype or (value.numel() != count) or (not value.is_contiguous()):
                     raise ValueError(f'contact {name} must be contiguous MPS {dtype} with {count} values')
         self._ensure_spatial_constants()
-        self._sp_validate_poses(poses, need_geom_quat=bool(getattr(self, '_tactile_sensors', None)))
+        if not fast_math:
+            self._sp_validate_poses(poses, need_geom_quat=bool(getattr(self, '_tactile_sensors', None)))
         tactile_resources = self._validate_tactile_resource_binding()
         nc = 0 if contact is None else int(contact['frame'].shape[1])
         dummy = self._s_dummy
         if contact is None:
             cfr = cfo = crow = cmu = dummy
-            cpk = torch.zeros(3, dtype=torch.int32, device=self._device)
-            slot = torch.zeros(1, dtype=torch.int32, device=self._device)
-            live = torch.zeros(1, dtype=torch.int32, device=self._device)
-            pge = torch.zeros(2, dtype=torch.int32, device=self._device)
+            if fast_math:
+                iz = getattr(self, '_fast_contact_iz', None)
+                if iz is None:
+                    iz = (torch.zeros(3, dtype=torch.int32, device=self._device), torch.zeros(1, dtype=torch.int32, device=self._device), torch.zeros(2, dtype=torch.int32, device=self._device))
+                    self._fast_contact_iz = iz
+                cpk, slot, pge = iz
+                live = slot
+            else:
+                cpk = torch.zeros(3, dtype=torch.int32, device=self._device)
+                slot = torch.zeros(1, dtype=torch.int32, device=self._device)
+                live = torch.zeros(1, dtype=torch.int32, device=self._device)
+                pge = torch.zeros(2, dtype=torch.int32, device=self._device)
         else:
             cfr, cfo = (contact['frame'].reshape(-1), contact['force'].reshape(-1))
             crow, cpk = (contact['records'].reshape(-1), contact['packed'].reshape(-1))
@@ -1679,18 +1750,39 @@ class SensorProgram:
             slot, live = (contact['slot_pair'].reshape(-1), contact['pair_live'].reshape(-1))
             pge = contact['pair_geoms'].reshape(-1)
         dest = self._s_state_out if out is None else out
-        if dest.device.type != 'mps' or tuple(dest.shape) != (b, d.nsensordata) or dest.dtype != torch.float32 or (not dest.is_contiguous()):
+        if not fast_math and (dest.device.type != 'mps' or tuple(dest.shape) != (b, d.nsensordata) or dest.dtype != torch.float32 or (not dest.is_contiguous())):
             raise ValueError('out must be contiguous float32 MPS with shape (batch, nsensordata)')
         if dest is not self._s_state_out:
             self._s_state_out.copy_(dest)
             dest = self._s_state_out
-        self._set_world_mask(world_mask)
-        self._stage_mask[0].fill_(1 << int(mujoco.mjtStage.mjSTAGE_ACC))
+        if fast_math and world_mask is None and self._sensor_awake_mask is None:
+            smask_contact = self._get_fast_stage_mask(1 << int(mujoco.mjtStage.mjSTAGE_ACC))
+            intprm_arg = getattr(self, '_fast_intprm_cached', None)
+            if intprm_arg is None:
+                intprm_arg = self._s_intprm()
+                self._fast_intprm_cached = intprm_arg
+        else:
+            self._set_world_mask(world_mask)
+            self._stage_mask[0].fill_(1 << int(mujoco.mjtStage.mjSTAGE_ACC))
+            smask_contact = self._stage_mask
+            intprm_arg = self._s_intprm()
         if self._tactile_status is not None:
             self._tactile_status.zero_()
             self._tactile_previous.copy_(dest)
-        cdims = torch.tensor([b, d.nsensor, d.nsensordata, nc, d.nsite, d.nbody, d.disableflags], dtype=torch.int32, device=self._device)
-        self._sp_contact(cfr, cfo, crow, cpk, cmu, slot, live, pge, self._rne_geom_bodyid, self._rne_site_bodyid, self._s_body_tree.reshape(-1), poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), self._s_site_geom.reshape(-1), self._s_meta.reshape(-1), self._s_intprm(), dest.reshape(-1), self._stage_mask, cdims, threads=(b * max(d.nsensor, 1),), group_size=(1,))
+        if fast_math:
+            cdims_cache = getattr(self, '_fast_cdims_cache', None)
+            if cdims_cache is None:
+                cdims_cache = {}
+                self._fast_cdims_cache = cdims_cache
+            cdims_key = (b, nc)
+            cdims = cdims_cache.get(cdims_key)
+            if cdims is None:
+                cdims = torch.tensor([b, d.nsensor, d.nsensordata, nc, d.nsite, d.nbody, d.disableflags], dtype=torch.int32, device=self._device)
+                cdims_cache[cdims_key] = cdims
+        else:
+            cdims = torch.tensor([b, d.nsensor, d.nsensordata, nc, d.nsite, d.nbody, d.disableflags], dtype=torch.int32, device=self._device)
+        n_cthreads = b * max(d.nsensor, 1)
+        self._sp_contact(cfr, cfo, crow, cpk, cmu, slot, live, pge, self._rne_geom_bodyid, self._rne_site_bodyid, self._s_body_tree.reshape(-1), poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), self._s_site_geom.reshape(-1), self._s_meta.reshape(-1), intprm_arg, dest.reshape(-1), smask_contact, cdims, threads=(n_cthreads,), group_size=(min(64, max(n_cthreads, 1)),))
         if getattr(self, '_tactile_sensors', None):
             self._evaluate_tactile(poses, contact, dest, resources=tactile_resources)
             torch.ne(self._tactile_status, 0, out=self._tactile_failed[:b])
@@ -1772,7 +1864,7 @@ class SensorProgram:
             self._geometry_queries.run(poses, self._s_meta.reshape(-1), self._stage_mask, dest)
         return dest
 
-    def run_acc_device(self, qpos, qvel, qacc, poses, *, qacc_low=None, xfrc=None, contact=None, eq_rowadr=None, jnt_map=None, ten_map=None, slot_pair=None, lam_raw=None, lam_nr=0, lam_stride=0, act_force=None, qfrc_act=None, out=None, world_mask=None):
+    def run_acc_device(self, qpos, qvel, qacc, poses, *, qacc_low=None, xfrc=None, contact=None, eq_rowadr=None, jnt_map=None, ten_map=None, slot_pair=None, lam_raw=None, lam_nr=0, lam_stride=0, act_force=None, qfrc_act=None, out=None, world_mask=None, fast_math=False):
         """Evaluate ACC force families on MPS; returns borrowed device sensordata.
 
     Runs cfrc_ext assembly, the RNE-post pass, then the ACC sensor kernel.
@@ -1785,67 +1877,147 @@ class SensorProgram:
         b = self.batch_size
         nb = d.nbody
         self._set_world_mask(world_mask)
-        for name, tensor, shape in (('qpos', qpos, (b, d.nq)), ('qvel', qvel, (b, d.nv)), ('qacc', qacc, (b, d.nv))):
-            if not isinstance(tensor, torch.Tensor) or tensor.device.type != 'mps' or tensor.dtype != torch.float32 or (tuple(tensor.shape) != shape) or (not tensor.is_contiguous()):
-                raise ValueError(f'{name} must be contiguous float32 MPS with shape {shape}')
-        if qacc_low is None:
+        if not fast_math:
+            for name, tensor, shape in (('qpos', qpos, (b, d.nq)), ('qvel', qvel, (b, d.nv)), ('qacc', qacc, (b, d.nv))):
+                if not isinstance(tensor, torch.Tensor) or tensor.device.type != 'mps' or tensor.dtype != torch.float32 or (tuple(tensor.shape) != shape) or (not tensor.is_contiguous()):
+                    raise ValueError(f'{name} must be contiguous float32 MPS with shape {shape}')
+            if qacc_low is None:
+                qacc_low = self._rne_qacc_low_zero
+            elif not isinstance(qacc_low, torch.Tensor) or qacc_low.device.type != 'mps' or qacc_low.dtype != torch.float32 or (tuple(qacc_low.shape) != (b, d.nv)) or (not qacc_low.is_contiguous()):
+                raise ValueError(f'qacc_low must be contiguous float32 MPS with shape {(b, d.nv)}')
+            for key, shape in (('body_pos', (b, nb, 3)), ('body_quat', (b, nb, 4)), ('inertial_pos', (b, nb, 3)), ('inertial_quat', (b, nb, 4)), ('site_pos', (b, d.nsite, 3)), ('site_quat', (b, d.nsite, 4)), ('geom_pos', (b, d.ngeom, 3)), ('cvel', (b, nb, 6)), ('root_com', (b, nb, 3))):
+                v = poses.get(key, None)
+                if not isinstance(v, torch.Tensor) or v.device.type != 'mps' or v.dtype != torch.float32 or (tuple(v.shape) != shape) or (not v.is_contiguous()):
+                    raise ValueError(f'poses[{key!r}] must be contiguous float32 MPS with shape {shape}')
+            for key, shape in (('joint_anchor', (b, d.njnt, 3)), ('joint_axis', (b, d.njnt, 3))):
+                v = poses.get(key, None)
+                if not isinstance(v, torch.Tensor) or v.device.type != 'mps' or v.dtype != torch.float32 or (tuple(v.shape) != shape) or (not v.is_contiguous()):
+                    raise ValueError(f'poses[{key!r}] must be contiguous float32 MPS with shape {shape}')
+        elif qacc_low is None:
             qacc_low = self._rne_qacc_low_zero
-        elif not isinstance(qacc_low, torch.Tensor) or qacc_low.device.type != 'mps' or qacc_low.dtype != torch.float32 or (tuple(qacc_low.shape) != (b, d.nv)) or (not qacc_low.is_contiguous()):
-            raise ValueError(f'qacc_low must be contiguous float32 MPS with shape {(b, d.nv)}')
-        for key, shape in (('body_pos', (b, nb, 3)), ('body_quat', (b, nb, 4)), ('inertial_pos', (b, nb, 3)), ('inertial_quat', (b, nb, 4)), ('site_pos', (b, d.nsite, 3)), ('site_quat', (b, d.nsite, 4)), ('geom_pos', (b, d.ngeom, 3)), ('cvel', (b, nb, 6)), ('root_com', (b, nb, 3))):
-            v = poses.get(key, None)
-            if not isinstance(v, torch.Tensor) or v.device.type != 'mps' or v.dtype != torch.float32 or (tuple(v.shape) != shape) or (not v.is_contiguous()):
-                raise ValueError(f'poses[{key!r}] must be contiguous float32 MPS with shape {shape}')
-        for key, shape in (('joint_anchor', (b, d.njnt, 3)), ('joint_axis', (b, d.njnt, 3))):
-            v = poses.get(key, None)
-            if not isinstance(v, torch.Tensor) or v.device.type != 'mps' or v.dtype != torch.float32 or (tuple(v.shape) != shape) or (not v.is_contiguous()):
-                raise ValueError(f'poses[{key!r}] must be contiguous float32 MPS with shape {shape}')
         nv, nj, nt, nu = (d.nv, d.njnt, d.ntendon, d.nu)
         nc = 0 if contact is None else int(contact['frame'].shape[1])
         dummy = self._s_dummy
         XF = xfrc.reshape(-1) if xfrc is not None else dummy
         has_x = 0 if xfrc is None else 1
-        if contact is None:
-            cfr = cfo = crow = cmu = dummy
-            cpk = torch.zeros(3, dtype=torch.int32, device=self._device)
-            pge = torch.zeros(2, dtype=torch.int32, device=self._device)
-            pof = torch.zeros(2, dtype=torch.int32, device=self._device)
-            plv = torch.zeros(1, dtype=torch.int32, device=self._device)
-            npairs = 0
+        if fast_math:
+            fcache = getattr(self, '_fast_acc_cache', None)
+            if fcache is None:
+                fcache = {
+                    'bjn': self._rne_body_jnt[:, 1].contiguous().reshape(-1),
+                    'i_zero1': torch.zeros(1, dtype=torch.int32, device=self._device),
+                    'i_zero2': torch.zeros(2, dtype=torch.int32, device=self._device),
+                    'i_zero3': torch.zeros(3, dtype=torch.int32, device=self._device),
+                    'jm_def': torch.full((max(nj, 1) * 3,), -1, dtype=torch.int32, device=self._device),
+                    'tm_def': torch.full((max(nt, 1) * 2,), -1, dtype=torch.int32, device=self._device),
+                    'dims': {},
+                }
+                self._fast_acc_cache = fcache
+            if contact is None:
+                cfr = cfo = crow = cmu = dummy
+                cpk, pge, pof, plv = (fcache['i_zero3'], fcache['i_zero2'], fcache['i_zero2'], fcache['i_zero1'])
+                npairs = 0
+            else:
+                cfr, cfo = (contact['frame'].reshape(-1), contact['force'].reshape(-1))
+                crow_t = contact['row']
+                crow = crow_t.reshape(-1) if crow_t.is_contiguous() else crow_t.contiguous().reshape(-1)
+                cpk = contact['packed'].reshape(-1)
+                cmu, pge = (contact['mu'].reshape(-1), contact['pair_geoms'].reshape(-1))
+                pof = contact['pair_offset'].reshape(-1)
+                plv = contact['pair_live'].reshape(-1)
+                npairs = int(contact.get('npairs', 0))
+            bjn = fcache['bjn']
+            eqr = eq_rowadr.reshape(-1) if eq_rowadr is not None else fcache['i_zero1']
+            neq_eff = int(eqr.numel()) if eq_rowadr is not None else 0
+            jm = jnt_map.reshape(-1) if jnt_map is not None else fcache['jm_def']
+            tm = ten_map.reshape(-1) if ten_map is not None else fcache['tm_def']
+            lam = lam_raw.reshape(-1) if lam_raw is not None else dummy
+            af = act_force.reshape(-1) if act_force is not None else dummy
+            qa = qfrc_act.reshape(-1) if qfrc_act is not None else dummy
+            has_act = 0 if act_force is None else 1
+            grav_off = 1 if d.disableflags & int(mujoco.mjtDisableBit.mjDSBL_GRAVITY) else 0
+            dkey = (b, neq_eff, nc, npairs, has_x, lam_nr, lam_stride, has_act, grav_off)
+            cached_dims = fcache['dims'].get(dkey)
+            if cached_dims is None or world_mask is not None:
+                adims = torch.tensor([b, nb, neq_eff, nc, npairs, has_x, lam_nr, lam_stride] + [1] * b, dtype=torch.int32, device=self._device)
+                rdims = torch.tensor([b, nb, nv, nj, grav_off] + [1] * b, dtype=torch.int32, device=self._device)
+                kdims = torch.tensor([b, d.nsensor, d.nsensordata, lam_nr, lam_stride, nc, nu, nt, nv, nj, nb, has_act, d.nsite, d.ngeom] + [1] * b, dtype=torch.int32, device=self._device)
+                if world_mask is not None:
+                    adims[8:].copy_(world_mask)
+                    rdims[5:].copy_(world_mask)
+                    kdims[14:].copy_(world_mask)
+                else:
+                    fcache['dims'][dkey] = (adims, rdims, kdims)
+            else:
+                adims, rdims, kdims = cached_dims
+            i_zero1 = fcache['i_zero1']
         else:
-            cfr, cfo = (contact['frame'].reshape(-1), contact['force'].reshape(-1))
-            crow, cpk = (contact['row'].contiguous().reshape(-1), contact['packed'].reshape(-1))
-            cmu, pge = (contact['mu'].reshape(-1), contact['pair_geoms'].reshape(-1))
-            pof = contact['pair_offset'].reshape(-1)
-            plv = contact['pair_live'].reshape(-1)
-            npairs = int(contact.get('npairs', 0))
-        bjn = self._rne_body_jnt[:, 1].contiguous().reshape(-1)
-        eqr = eq_rowadr.reshape(-1) if eq_rowadr is not None else torch.zeros(1, dtype=torch.int32, device=self._device)
-        neq_eff = int(eqr.numel()) if eq_rowadr is not None else 0
-        jm = jnt_map.reshape(-1) if jnt_map is not None else torch.full((max(nj, 1) * 3,), -1, dtype=torch.int32, device=self._device)
-        tm = ten_map.reshape(-1) if ten_map is not None else torch.full((max(nt, 1) * 2,), -1, dtype=torch.int32, device=self._device)
-        lam = lam_raw.reshape(-1) if lam_raw is not None else dummy
-        af = act_force.reshape(-1) if act_force is not None else dummy
-        qa = qfrc_act.reshape(-1) if qfrc_act is not None else dummy
-        has_act = 0 if act_force is None else 1
-        adims = torch.tensor([b, nb, neq_eff, nc, npairs, has_x, lam_nr, lam_stride] + [1] * b, dtype=torch.int32, device=self._device)
-        if world_mask is not None:
-            adims[8:].copy_(world_mask)
-        self._rne_assemble(XF, cfr, cfo, crow, cpk, cmu, pge, pof, self._rne_geom_bodyid, bjn, self._rne_eq_meta.reshape(-1), eqr, self._rne_eq_data.reshape(-1), self._rne_site_lpos.reshape(-1), self._rne_site_bodyid, lam, poses['body_pos'].reshape(-1), poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), self._rne_mass, self._rne_body_tree.reshape(-1), self._rne_ext.reshape(-1), adims, self._rne_com_scratch.reshape(-1), threads=(b,), group_size=(1,))
-        grav_off = 1 if d.disableflags & int(mujoco.mjtDisableBit.mjDSBL_GRAVITY) else 0
-        rdims = torch.tensor([b, nb, nv, nj, grav_off] + [1] * b, dtype=torch.int32, device=self._device)
-        if world_mask is not None:
-            rdims[5:].copy_(world_mask)
-        self._rne_post(qvel.reshape(-1) if nv else dummy, qacc.reshape(-1) if nv else dummy, poses['cvel'].reshape(-1), self._rne_mass, self._rne_inertia.reshape(-1), self._rne_body_tree.reshape(-1), self._rne_body_jnt.reshape(-1), self._rne_jnt_type if nj else torch.zeros(1, dtype=torch.int32, device=self._device), self._rne_jnt_dofadr if nj else torch.zeros(1, dtype=torch.int32, device=self._device), poses['joint_anchor'].reshape(-1) if nj else dummy, poses['joint_axis'].reshape(-1) if nj else dummy, poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['body_quat'].reshape(-1), self._rne_ext.reshape(-1), self._rne_cacc_pair.reshape(-1), self._rne_cfrc.reshape(-1), self._rne_scom.reshape(-1), rdims, self._rne_gravity, self._rne_com_scratch.reshape(-1), qacc_low.reshape(-1) if nv else dummy, threads=(b,), group_size=(1,))
+            if contact is None:
+                cfr = cfo = crow = cmu = dummy
+                cpk = torch.zeros(3, dtype=torch.int32, device=self._device)
+                pge = torch.zeros(2, dtype=torch.int32, device=self._device)
+                pof = torch.zeros(2, dtype=torch.int32, device=self._device)
+                plv = torch.zeros(1, dtype=torch.int32, device=self._device)
+                npairs = 0
+            else:
+                cfr, cfo = (contact['frame'].reshape(-1), contact['force'].reshape(-1))
+                crow, cpk = (contact['row'].contiguous().reshape(-1), contact['packed'].reshape(-1))
+                cmu, pge = (contact['mu'].reshape(-1), contact['pair_geoms'].reshape(-1))
+                pof = contact['pair_offset'].reshape(-1)
+                plv = contact['pair_live'].reshape(-1)
+                npairs = int(contact.get('npairs', 0))
+            bjn = self._rne_body_jnt[:, 1].contiguous().reshape(-1)
+            eqr = eq_rowadr.reshape(-1) if eq_rowadr is not None else torch.zeros(1, dtype=torch.int32, device=self._device)
+            neq_eff = int(eqr.numel()) if eq_rowadr is not None else 0
+            jm = jnt_map.reshape(-1) if jnt_map is not None else torch.full((max(nj, 1) * 3,), -1, dtype=torch.int32, device=self._device)
+            tm = ten_map.reshape(-1) if ten_map is not None else torch.full((max(nt, 1) * 2,), -1, dtype=torch.int32, device=self._device)
+            lam = lam_raw.reshape(-1) if lam_raw is not None else dummy
+            af = act_force.reshape(-1) if act_force is not None else dummy
+            qa = qfrc_act.reshape(-1) if qfrc_act is not None else dummy
+            has_act = 0 if act_force is None else 1
+            adims = torch.tensor([b, nb, neq_eff, nc, npairs, has_x, lam_nr, lam_stride] + [1] * b, dtype=torch.int32, device=self._device)
+            if world_mask is not None:
+                adims[8:].copy_(world_mask)
+            grav_off = 1 if d.disableflags & int(mujoco.mjtDisableBit.mjDSBL_GRAVITY) else 0
+            rdims = torch.tensor([b, nb, nv, nj, grav_off] + [1] * b, dtype=torch.int32, device=self._device)
+            if world_mask is not None:
+                rdims[5:].copy_(world_mask)
+            kdims = torch.tensor([b, d.nsensor, d.nsensordata, lam_nr, lam_stride, nc, nu, nt, nv, nj, nb, has_act, d.nsite, d.ngeom] + [1] * b, dtype=torch.int32, device=self._device)
+            if world_mask is not None:
+                kdims[14:].copy_(world_mask)
+            i_zero1 = None
+        gs_b = min(64, max(b, 1))
+        jnt_type_arg = self._rne_jnt_type if nj else (i_zero1 if i_zero1 is not None else torch.zeros(1, dtype=torch.int32, device=self._device))
+        jnt_dof_arg = self._rne_jnt_dofadr if nj else (i_zero1 if i_zero1 is not None else torch.zeros(1, dtype=torch.int32, device=self._device))
+        if fast_math and world_mask is None:
+            needs_cfrc = getattr(self, '_fast_needs_cfrc', None)
+            if needs_cfrc is None:
+                needs_cfrc = bool(np.any(np.isin(d.sensor_type, (4, 5))))
+                self._fast_needs_cfrc = needs_cfrc
+        else:
+            needs_cfrc = True
+        if needs_cfrc:
+            self._rne_assemble(XF, cfr, cfo, crow, cpk, cmu, pge, pof, self._rne_geom_bodyid, bjn, self._rne_eq_meta.reshape(-1), eqr, self._rne_eq_data.reshape(-1), self._rne_site_lpos.reshape(-1), self._rne_site_bodyid, lam, poses['body_pos'].reshape(-1), poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), self._rne_mass, self._rne_body_tree.reshape(-1), self._rne_ext.reshape(-1), adims, self._rne_com_scratch.reshape(-1), threads=(b,), group_size=(gs_b,))
+            self._rne_post(qvel.reshape(-1) if nv else dummy, qacc.reshape(-1) if nv else dummy, poses['cvel'].reshape(-1), self._rne_mass, self._rne_inertia.reshape(-1), self._rne_body_tree.reshape(-1), self._rne_body_jnt.reshape(-1), jnt_type_arg, jnt_dof_arg, poses['joint_anchor'].reshape(-1) if nj else dummy, poses['joint_axis'].reshape(-1) if nj else dummy, poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['body_quat'].reshape(-1), self._rne_ext.reshape(-1), self._rne_cacc_pair.reshape(-1), self._rne_cfrc.reshape(-1), self._rne_scom.reshape(-1), rdims, self._rne_gravity, self._rne_com_scratch.reshape(-1), qacc_low.reshape(-1) if nv else dummy, threads=(b,), group_size=(gs_b,))
+        else:
+            needs_cacc = getattr(self, '_fast_needs_cacc', None)
+            if needs_cacc is None:
+                needs_cacc = bool(np.any(np.isin(d.sensor_type, (1, 33, 34))))
+                self._fast_needs_cacc = needs_cacc
+            if needs_cacc:
+                self._rne_cacc_fast(qvel.reshape(-1) if nv else dummy, qacc.reshape(-1) if nv else dummy, poses['cvel'].reshape(-1), self._rne_body_tree.reshape(-1), self._rne_body_jnt.reshape(-1), jnt_type_arg, jnt_dof_arg, poses['joint_anchor'].reshape(-1) if nj else dummy, poses['joint_axis'].reshape(-1) if nj else dummy, poses['body_quat'].reshape(-1), poses['root_com'].reshape(-1), self._rne_cacc_pair.reshape(-1), self._rne_scom.reshape(-1), rdims, self._rne_gravity, threads=(b,), group_size=(gs_b,))
         dest = self._s_state_out if out is None else out
-        if dest.device.type != 'mps' or tuple(dest.shape) != (b, d.nsensordata) or dest.dtype != torch.float32 or (not dest.is_contiguous()):
+        if not fast_math and (dest.device.type != 'mps' or tuple(dest.shape) != (b, d.nsensordata) or dest.dtype != torch.float32 or (not dest.is_contiguous())):
             raise ValueError('out must be contiguous float32 MPS with shape (batch, nsensordata)')
         if dest is not self._s_state_out:
             self._s_state_out.copy_(dest)
             dest = self._s_state_out
-        self._stage_mask[0].fill_(1 << int(mujoco.mjtStage.mjSTAGE_ACC))
-        kdims = torch.tensor([b, d.nsensor, d.nsensordata, lam_nr, lam_stride, nc, nu, nt, nv, nj, nb, has_act, d.nsite, d.ngeom] + [1] * b, dtype=torch.int32, device=self._device)
-        if world_mask is not None:
-            kdims[14:].copy_(world_mask)
-        self._rne_acc(self._rne_cacc_pair.reshape(-1), self._rne_cfrc.reshape(-1), self._rne_scom.reshape(-1), af, qa, self._rne_act_trn.reshape(-1), jm, tm, lam, poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), poses['body_pos'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['geom_pos'].reshape(-1) if d.ngeom else dummy, poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), cfr, cfo, crow, cpk, cmu, slot_pair.reshape(-1) if slot_pair is not None else torch.zeros(1, dtype=torch.int32, device=self._device), plv, self._s_site_geom.reshape(-1), self._s_meta.reshape(-1), self._rne_geom_bodyid, self._rne_site_bodyid, self._rne_body_weld, dest.reshape(-1), self._stage_mask, kdims, threads=(b * max(d.nsensor, 1),), group_size=(1,))
+        if fast_math and world_mask is None and self._sensor_awake_mask is None:
+            smask_acc = self._get_fast_stage_mask(1 << int(mujoco.mjtStage.mjSTAGE_ACC))
+        else:
+            self._stage_mask[0].fill_(1 << int(mujoco.mjtStage.mjSTAGE_ACC))
+            smask_acc = self._stage_mask
+        n_acc_threads = b * max(d.nsensor, 1)
+        slot_pair_arg = slot_pair.reshape(-1) if slot_pair is not None else (i_zero1 if i_zero1 is not None else torch.zeros(1, dtype=torch.int32, device=self._device))
+        self._rne_acc(self._rne_cacc_pair.reshape(-1), self._rne_cfrc.reshape(-1), self._rne_scom.reshape(-1), af, qa, self._rne_act_trn.reshape(-1), jm, tm, lam, poses['site_pos'].reshape(-1), poses['site_quat'].reshape(-1), poses['body_pos'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['geom_pos'].reshape(-1) if d.ngeom else dummy, poses['cvel'].reshape(-1), poses['root_com'].reshape(-1), cfr, cfo, crow, cpk, cmu, slot_pair_arg, plv, self._s_site_geom.reshape(-1), self._s_meta.reshape(-1), self._rne_geom_bodyid, self._rne_site_bodyid, self._rne_body_weld, dest.reshape(-1), smask_acc, kdims, threads=(n_acc_threads,), group_size=(min(64, max(n_acc_threads, 1)),))
         return dest

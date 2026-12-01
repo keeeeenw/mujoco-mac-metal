@@ -164,6 +164,50 @@ kernel void query_scene_rays(
   out_status[index]=status;
 }
 
+kernel void query_scene_rays_per_ray_exclude(
+    device const float* geom_pos [[buffer(0)]],
+    device const float* geom_quat [[buffer(1)]],
+    device const int* metadata [[buffer(2)]],
+    device const float* sizes [[buffer(3)]],
+    device const float* hull [[buffer(4)]],
+    device const int* hull_info [[buffer(5)]],
+    device const float* octree [[buffer(6)]],
+    device const int* octinfo [[buffer(7)]],
+    device const int* sdf_kind [[buffer(8)]],
+    device const float* sdf_attributes [[buffer(9)]],
+    device const float* sdf_attributes_low [[buffer(10)]],
+    device const float* rbound [[buffer(11)]],
+    device const float* origins [[buffer(12)]],
+    device const float* vectors [[buffer(13)]],
+    device const int* groups [[buffer(14)]],
+    device const float* cutoff [[buffer(15)]],
+    constant int* dims [[buffer(16)]],
+    device float* distance [[buffer(17)]],
+    device int* hit [[buffer(18)]],
+    device float* normal [[buffer(19)]],
+    device int* out_status [[buffer(20)]],
+    device const int* bodyexclude_per_ray [[buffer(21)]],
+    uint index [[thread_position_in_grid]]) {
+  int batch = dims[0], nray = dims[1], ng = dims[2];
+  if (index >= uint(batch * nray)) return;
+  int world = int(index) / nray;
+  int ray_id = int(index) - world * nray;
+  int bodyexclude = bodyexclude_per_ray[ray_id];
+  float3 origin = sp_r3(origins, 3 * index), direction = sp_r3(vectors, 3 * index);
+  int status = 0, nearest = -1;
+  float3 best_normal = float3(0.0f);
+  float best = qr_scene_hit(origin, direction, world, ng, geom_pos, geom_quat,
+      metadata, sizes, hull, hull_info, octree, octinfo, sdf_kind, sdf_attributes,
+      sdf_attributes_low, rbound, groups, dims[3], bodyexclude, dims[5], bool(dims[6]),
+      cutoff[0], bool(dims[7]), nearest, best_normal, status);
+  distance[index] = status == 0 ? best : -1.0f;
+  hit[index] = status == 0 ? nearest : -1;
+  normal[3 * index] = status == 0 ? best_normal.x : 0.0f;
+  normal[3 * index + 1] = status == 0 ? best_normal.y : 0.0f;
+  normal[3 * index + 2] = status == 0 ? best_normal.z : 0.0f;
+  out_status[index] = status;
+}
+
 inline void qr_camera_frame(int cam,int world,int nb,
     device const int* meta,device const float* values,
     device const float* body_pos,device const float* body_quat,

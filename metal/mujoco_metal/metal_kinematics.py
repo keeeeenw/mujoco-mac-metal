@@ -167,6 +167,7 @@ class MetalKinematics:
         self._device = torch.device('mps')
         self._library = compile_metal_shader(_kinematics_shader_source(), torch)
         self._kernel = self._library.forward_kinematics
+        self._fast_kernel = self._library.forward_kinematics_fast_f32
         self._prepare_rows_kernel = self._library.prepare_fk_rows
         packed_i, offsets_i = _pack_fk_constants(host_arrays, _FK_INT_INPUTS, np.int32)
         packed_f, offsets_f = _pack_fk_constants(host_arrays, _FK_FLOAT_INPUTS, np.float32)
@@ -196,6 +197,7 @@ class MetalKinematics:
         out_offsets, out_cursor = _fk_output_layout(m, batch_size)
         _validate_workspace_index_capacity(batch_size, {'pose_output_arena': out_cursor}, {'pose_output_offset': out_cursor})
         outputs['pose_output'] = _original013_create('pose_output', torch.empty(out_cursor, dtype=torch.float32, device=self._device))
+        outputs['pose_output'].zero_()
         for name, count_name, width in _FK_OUTPUTS:
             count = int(getattr(m, count_name))
             elements = max(batch_size * count * width, 1)
@@ -329,12 +331,13 @@ class MetalKinematics:
         else:
             out['position_words'][:batch * 2 * self.model.nq].reshape(batch, 2 * self.model.nq).copy_(qpos_words)
         zero = out['qpos']
-        self._prepare_rows_kernel(world_mask, mocap_pos.reshape(-1) if nmocap else zero, mocap_quat.reshape(-1) if nmocap else zero, awake.reshape(-1), auxiliary, out['dims'], threads=(batch,), group_size=(1,))
+        gs = (min(64, max(batch, 1)),)
+        self._prepare_rows_kernel(world_mask, mocap_pos.reshape(-1) if nmocap else zero, mocap_quat.reshape(-1) if nmocap else zero, awake.reshape(-1), auxiliary, out['dims'], threads=(batch,), group_size=gs)
         if self.model.nq:
             qbuf = qpos.reshape(-1)
         else:
             qbuf = out['qpos']
-        self._kernel(self._arrays['static_int'], self._arrays['static_float'], qbuf, out['pose_output'], world_mask, auxiliary, out['dims'], out['position_words'], threads=(batch,), group_size=(1,))
+        self._kernel(self._arrays['static_int'], self._arrays['static_float'], qbuf, out['pose_output'], world_mask, auxiliary, out['dims'], out['position_words'], threads=(batch,), group_size=gs)
         result = {}
         for kind, count in (('body', self.model.nbody), ('geom', self.model.ngeom), ('site', self.model.nsite), ('inertial', self.model.nbody)):
             result[f'{kind}_pos'] = _shape_output(out[f'{kind}_pos'], batch, count, 3)
@@ -352,6 +355,34 @@ class MetalKinematics:
         result['geom_pos_low'] = _shape_output(out['geom_pos_low'], batch, self.model.ngeom, 3)
         result['geom_pos_tail'] = _shape_output(out['geom_pos_tail'], batch, self.model.ngeom, 3)
         return result
+
+    def run_fast_device(self, qpos, mocap_pos=None, mocap_quat=None):
+        """Fast single-dispatch hardware float32 FK for fast_math=True stepping."""
+        workspace = self._workspace
+        batch = workspace['batch_size']
+        out = workspace['outputs']
+        nmocap = int(self.model.nmocap)
+        zero = out['qpos']
+        qbuf = qpos.reshape(-1) if self.model.nq else zero
+        mpos = mocap_pos.reshape(-1) if (nmocap and mocap_pos is not None) else zero
+        mquat = mocap_quat.reshape(-1) if (nmocap and mocap_quat is not None) else zero
+        self._fast_kernel(self._arrays['static_int'], self._arrays['static_float'], qbuf, out['pose_output'], out['auxiliary'], out['dims'], mpos, mquat, threads=(batch,), group_size=(min(64, max(batch, 1)),))
+        fast_result = workspace.get('_fast_result')
+        if fast_result is None:
+            fast_result = {}
+            for kind, count in (('body', self.model.nbody), ('geom', self.model.ngeom), ('site', self.model.nsite), ('inertial', self.model.nbody)):
+                fast_result[f'{kind}_pos'] = _shape_output(out[f'{kind}_pos'], batch, count, 3)
+                fast_result[f'{kind}_quat'] = _shape_output(out[f'{kind}_quat'], batch, count, 4)
+                fast_result[f'{kind}_quat_low'] = _shape_output(out[f'{kind}_quat_low'], batch, count, 4)
+                fast_result[f'{kind}_quat_tail'] = _shape_output(out[f'{kind}_quat_tail'], batch, count, 4)
+                fast_result[f'{kind}_pos_low'] = _shape_output(out[f'{kind}_pos_low'], batch, count, 3)
+                fast_result[f'{kind}_pos_tail'] = _shape_output(out[f'{kind}_pos_tail'], batch, count, 3)
+            for name in ('geom_xmat', 'geom_xmat_low', 'geom_xmat_tail'):
+                fast_result[name] = _shape_output(out[name], batch, self.model.ngeom, 9)
+            for name in ('joint_anchor', 'joint_axis', 'joint_anchor_low', 'joint_anchor_tail', 'joint_axis_low', 'joint_axis_tail'):
+                fast_result[name] = _shape_output(out[name], batch, self.model.njnt, 3)
+            workspace['_fast_result'] = fast_result
+        return fast_result
 
     def pose_mismatch(self):
         """Return the borrowed device mismatch mask from the most recent FK."""

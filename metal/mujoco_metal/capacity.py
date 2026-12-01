@@ -1370,7 +1370,8 @@ def estimate_workspace(nv, npairs, nslots, nr, nr_joint, neq, batch,
                        nbody=0, nsite=0, mass_storage="dense",
                        component_nnz=0, ncomponent=0,
                        component_configured=False,
-                       jacobian_kind="dense", jacobian_nnz=None):
+                       jacobian_kind="dense", jacobian_nnz=None,
+                       fast_math=False):
   """Budget solver buffers and the fixed-capacity milestone-017 maps.
 
   Returns ``(parts, total)`` with exact sizes for current coupled solver
@@ -1441,6 +1442,45 @@ def estimate_workspace(nv, npairs, nslots, nr, nr_joint, neq, batch,
   contact_jacobian_words = (b * nc * 6 * v
                             if jacobian_kind == "dense" else 1)
   blocks = max((int(nr) + 255) // 256, 1)
+  if fast_math:
+    r_cap = max(min(int(nr), max(512, int(nr_joint) + 384)), 1)
+    e_cap = max(min(int(nr) // 2, 256), 1)
+    t_cap = max(int(ntree), 1)
+    nb_cap = max(int(nbody), 1)
+    fast_float_words = b * (2 * v * v + 10 * v + (v + 9) * r_cap + 5 * e_cap)
+    fast_int_words = b * (2 * v + nb_cap + 4 * t_cap + 5 * r_cap + 3 * e_cap)
+    fast_debug_words = b * (7 * int(nr) + 12 * v)
+    parts = (
+        ("contact_row_data", _bytes(guarded(b * nc * 60))),
+        ("contact_frame", _bytes(guarded(b * nc * 12))),
+        ("contact_slot_active", _bytes(guarded(b * nc))),
+        ("contact_jacobian", _bytes(guarded(contact_jacobian_words))),
+        ("pair_mask", _bytes(guarded(b * max(int(npairs), 1)))),
+        ("pair_const_lo", _bytes(max(int(npairs) * 46, 46) +
+                                 cp4_writer_trace_suffix_words())),
+        ("workspace_J", _bytes(guarded(b * jacobian_words))),
+        ("workspace_debug", _bytes(guarded(fast_debug_words))),
+        ("fast_scratch", _bytes(guarded(fast_float_words))),
+        ("fast_int_scratch", _bytes_i32(guarded(fast_int_words))),
+        ("solver_dims", _bytes_i32(
+            22 + 6 + max(nv, 1) + 10 * int(nr) + 22 + b)),
+        ("contact.body_dims", _bytes_i32(6 + b)),
+        ("pair_contact_world_mask_suffix", _bytes_i32(1 + b)),
+        ("out_force", _bytes(guarded(b * v))),
+        ("out_acc", _bytes(guarded(2 * b * int(nv)))),
+        ("out_status", _bytes_i32(b)),
+        ("out_diagnostics", _bytes(guarded(b * 10))),
+        ("out_contact_force", _bytes(guarded(b * nc * 11))),
+        ("out_joint_force", _bytes(guarded(b * max(int(nr_joint), 1)))),
+        ("eq_active_default", _bytes_i32(b * max(int(neq), 1))),
+    )
+    for name, nbytes in parts:
+      _check_i32_elements(name, nbytes // 4)
+    contact_force = max(b * nc * 11, 1)
+    joint_force = b * max(int(nr_joint), 1)
+    _check_i32_elements("force_outputs", contact_force + joint_force)
+    _check_i32_elements("pair_contact_offsets_dims", int(npairs) + 11 + nc + 1 + b)
+    return parts, sum(value for _, value in parts)
   parts = (
       ("contact_row_data", _bytes(guarded(b * nc * 60))),
       ("contact_velocity_words", _bytes(guarded(2 * b * nv))),
@@ -1622,7 +1662,8 @@ def estimate_capacity(model, batch_size, npairs, nslots, nr, *, neq=0,
                       magnetic_force_plugins=0,
                       site_feedback_plugins=0,
                       native_actuator_user_workspace_bytes=0,
-                      jacobian_kind=None, jacobian_nnz=None) -> CapacityEstimate:
+                      jacobian_kind=None, jacobian_nnz=None,
+                      fast_math=False) -> CapacityEstimate:
   """Build a deterministic estimate from lowering counts.
 
   `npairs`/`nslots`/`nr` come from the coupled lowering (candidate counts,
@@ -1648,8 +1689,10 @@ def estimate_capacity(model, batch_size, npairs, nslots, nr, *, neq=0,
     # candidate-pair capacity, which may include generated pairs absent from
     # model.npair. Callers with the lowered descriptor should pass it exactly.
     touch_grid_pair_capacity = npairs
+  rhs_cap = (1 if (fast_math and int(model.opt.solver) != int(mujoco.mjtSolver.mjSOL_PGS))
+             else max(nr + 1, 1))
   validate_runtime_buffers(
-      model, batch, npairs=npairs, rhs_capacity=max(nr + 1, 1),
+      model, batch, npairs=npairs, rhs_capacity=rhs_cap,
       coupled_rows=nr,
       mass_storage=mass_storage,
       legacy_contact_pairs=legacy_contact_pairs,
@@ -1702,13 +1745,14 @@ def estimate_capacity(model, batch_size, npairs, nslots, nr, *, neq=0,
       mass_storage=mass_storage, component_nnz=component_nnz,
       ncomponent=component_count,
       component_configured=(mass_storage == "block_sparse"),
-      jacobian_kind=jacobian_kind, jacobian_nnz=jacobian_nnz)
+      jacobian_kind=jacobian_kind, jacobian_nnz=jacobian_nnz,
+      fast_math=fast_math)
   # Include profile-independent and conditional runtime buffers in the memory
   # envelope. Address guards already ran once through the same per-buffer
   # inventory in validate_runtime_buffers().
   runtime_parts = []
   for name, elements in _runtime_buffer_sizes(
-      model, batch, npairs=npairs, rhs_capacity=max(nr + 1, 1),
+      model, batch, npairs=npairs, rhs_capacity=rhs_cap,
       coupled_rows=nr,
       mass_storage=mass_storage,
       legacy_contact_pairs=legacy_contact_pairs,
@@ -1785,7 +1829,7 @@ def check_capacity(estimate, limits=None) -> CapacityEstimate:
   return estimate
 
 
-def model_component_capacity_limits(model, batch_size):
+def model_component_capacity_limits(model, batch_size, *, fast_math=False):
   """Build a default scalable budget from exact compiled model counts.
 
   These are admission ceilings, not kernel-local truncation values. The
@@ -1809,8 +1853,9 @@ def model_component_capacity_limits(model, batch_size):
       model, batch_size, int(lowered.npairs), int(lowered.ncontacts_max),
       int(lowered.nr), neq=int(model.neq), nr_joint=int(lowered.nr_joint),
       mass_storage="block_sparse",
-      jacobian_kind=lowered.jacobian_kind)
-  row_matrix_bytes = 4 * int(batch_size) * int(lowered.nr) * int(lowered.nr)
+      jacobian_kind=lowered.jacobian_kind,
+      fast_math=fast_math)
+  row_matrix_bytes = 0 if fast_math else (4 * int(batch_size) * int(lowered.nr) * int(lowered.nr))
   memory_budget = max(
       CapacityLimits().memory_budget_bytes,
       16 * int(estimate.memory_bytes) + 16 * row_matrix_bytes)

@@ -1113,6 +1113,7 @@ class MetalActuators:
         self._user_callback_plugins = ()
         self._user_callback_bindings = {}
         self._last_user_callback_outputs = {}
+        self._dirty_world_masks = set()
         self._bundled_pid = None
         if bool(np.any(meta.plugin_actuator_mask)):
             from mujoco_metal.bundled_pid import MetalBundledPID
@@ -1165,12 +1166,13 @@ class MetalActuators:
         qpos_flat = qpos.reshape(-1) if nq else self._dummy
         qvel_flat = qvel.reshape(-1) if nv else self._dummy
         args = [qpos_flat, qvel_flat, poses['body_pos'].reshape(-1), poses['body_quat'].reshape(-1), poses['site_pos'].reshape(-1) if meta.nsite else self._dummy, poses['site_quat'].reshape(-1) if meta.nsite else self._dummy, poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), self._trntype, self._trnid, self._gear, self._crank, self._flmap, self._fmmap, self._jnt_type, self._jnt_qposadr, self._jnt_dofadr, self._body_parentid, self._body_jntadr, self._body_jntnum, self._body_weldid, self._body_dofadr, self._body_dofnum, self._dof_parentid, self._site_bodyid, self._kin_dims, w['length'], w['velocity'], w['moment']]
-        self._kin_kernel(*args, threads=(b,), group_size=(1,))
+        gs = (min(64, max(b, 1)),)
+        self._kin_kernel(*args, threads=(b,), group_size=gs)
         if meta.has_body_transmission:
             if contacts is None:
                 raise ValueError('BODY transmissions require same-step candidate contacts')
             self._copy_world_mask(contacts['dims'], 6, world_mask)
-            self._body_kernel(w['moment'], contacts['frame'], contacts['jacobian'], contacts['pair_geoms'], contacts['geom_bodyid'], contacts['pair_offset'], self._trntype, self._trnid, contacts['dims'], threads=(b,), group_size=(1,))
+            self._body_kernel(w['moment'], contacts['frame'], contacts['jacobian'], contacts['pair_geoms'], contacts['geom_bodyid'], contacts['pair_offset'], self._trntype, self._trnid, contacts['dims'], threads=(b,), group_size=gs)
             self.run_velocity_kinematics({'length': w['length'].reshape(b, nu), 'moment': w['moment'].reshape(b, nu, max(nv, 1))}, qvel, world_mask=world_mask)
         return {'length': w['length'].reshape(b, nu), 'velocity': w['velocity'].reshape(b, nu), 'moment': w['moment'].reshape(b, nu, max(nv, 1))}
 
@@ -1186,7 +1188,7 @@ class MetalActuators:
             self._check(position_kin[name], name, shape)
         velocity = self._ws['velocity'].reshape(b, nu)
         self._copy_world_mask(self._cached_velocity_dims, 3, world_mask)
-        self._cached_velocity_kernel(qvel.reshape(-1) if nv else self._dummy, position_kin['moment'].reshape(-1), self._cached_velocity_dims, velocity.reshape(-1), threads=(b,), group_size=(1,))
+        self._cached_velocity_kernel(qvel.reshape(-1) if nv else self._dummy, position_kin['moment'].reshape(-1), self._cached_velocity_dims, velocity.reshape(-1), threads=(b,), group_size=(min(64, max(b, 1)),))
         return {'length': position_kin['length'], 'moment': position_kin['moment'], 'velocity': velocity}
 
     def run_forces(self, ctrl, act, kin, gravcomp=None, *, time=None, plugin_ctrl=None, world_mask=None, callback_state=None, callback_mask=None):
@@ -1213,7 +1215,8 @@ class MetalActuators:
         kin_len = kin['length'].reshape(-1)
         kin_vel = kin['velocity'].reshape(-1)
         kin_mom = kin['moment'].reshape(-1)
-        self._dot_kernel(ctrl.reshape(-1), act_flat, kin_len, kin_vel, self._dyntype, self._dynprm, self._gainprm, self._biasprm, self._actadr, self._actnum, self._ctrllimited, self._ctrlrange, self._dot_dims, self._dt, w['act_dot'], w['ctrl_used'], threads=(b,), group_size=(1,))
+        gs = (min(64, max(b, 1)),)
+        self._dot_kernel(ctrl.reshape(-1), act_flat, kin_len, kin_vel, self._dyntype, self._dynprm, self._gainprm, self._biasprm, self._actadr, self._actnum, self._ctrllimited, self._ctrlrange, self._dot_dims, self._dt, w['act_dot'], w['ctrl_used'], threads=(b,), group_size=gs)
         self._last_user_callback_outputs = {}
         actuation_disabled = bool(meta.disableflags & int(mujoco.mjtDisableBit.mjDSBL_ACTUATION))
         if self._user_callback_plugins and (not actuation_disabled):
@@ -1233,8 +1236,8 @@ class MetalActuators:
             plugin_force_mask = self._bundled_pid.actuator_mask
         else:
             plugin_force_mask = self._actadr
-        self._force_kernel(w['ctrl_used'], act_flat, w['act_dot'], kin_len, kin_vel, self._gaintype, self._gainprm, self._biastype, self._biasprm, self._actadr, self._actnum, self._actearly, self._dyntype, self._dynprm, self._forcelimited, self._forcerange, self._trntype, self._trnid, self._tendon_limited, self._tendon_range, self._group, self._lengthrange, self._acc0, self._force_dims, self._dt, w['force'], w['ctrl_used'], plugin_force.reshape(-1), plugin_force_mask, w['user_gain'], w['user_bias'], threads=(b,), group_size=(1,))
-        self._qfrc_kernel(w['force'], kin_mom, grav, self._jnt_limited, self._jnt_range, self._jnt_dofadr, self._jnt_type, self._jnt_gravcomp, self._qfrc_dims, w['qfrc'], threads=(b,), group_size=(1,))
+        self._force_kernel(w['ctrl_used'], act_flat, w['act_dot'], kin_len, kin_vel, self._gaintype, self._gainprm, self._biastype, self._biasprm, self._actadr, self._actnum, self._actearly, self._dyntype, self._dynprm, self._forcelimited, self._forcerange, self._trntype, self._trnid, self._tendon_limited, self._tendon_range, self._group, self._lengthrange, self._acc0, self._force_dims, self._dt, w['force'], w['ctrl_used'], plugin_force.reshape(-1), plugin_force_mask, w['user_gain'], w['user_bias'], threads=(b,), group_size=gs)
+        self._qfrc_kernel(w['force'], kin_mom, grav, self._jnt_limited, self._jnt_range, self._jnt_dofadr, self._jnt_type, self._jnt_gravcomp, self._qfrc_dims, w['qfrc'], threads=(b,), group_size=gs)
         return {'act_dot': w['act_dot'].reshape(b, max(na, 1)), 'force': w['force'].reshape(b, nu), 'ctrl': w['ctrl_used'].reshape(b, nu), 'qfrc': w['qfrc'].reshape(b, max(nv, 1))}
 
     def project_plugin_force(self, force, moment, out, *, world_mask=None):
@@ -1250,7 +1253,7 @@ class MetalActuators:
         if nv == 0:
             return out
         self._copy_world_mask(self._plugin_qfrc_dims, 3, world_mask)
-        self._plugin_qfrc_kernel(force.reshape(-1), moment.reshape(-1), self._plugin_qfrc_dims, out.reshape(-1), threads=(b,), group_size=(1,))
+        self._plugin_qfrc_kernel(force.reshape(-1), moment.reshape(-1), self._plugin_qfrc_dims, out.reshape(-1), threads=(b,), group_size=(min(64, max(b, 1)),))
         return out
 
     def run_velocity_derivative(self, ctrl, act, kin, *, edge_values=None, world_mask=None):
@@ -1279,20 +1282,24 @@ class MetalActuators:
             else:
                 self._check(edge_values, 'edge_values', (b, width))
                 derivative = edge_values
-            self._velocity_derivative_kernel(ctrl.reshape(-1), act.reshape(-1) if meta.na else self._dummy, w['act_dot'], kin['length'].reshape(-1), kin['velocity'].reshape(-1), w['force'], kin['moment'].reshape(-1), self._gaintype, self._gainprm, self._biastype, self._biasprm, self._dyntype, self._dynprm, self._actadr, self._actnum, self._actearly, self._actlimited, self._actrange, self._group, self._forcelimited, self._forcerange, self._lengthrange, self._acc0, self._derivative_dims, self._dt, derivative.reshape(-1), self._derivative_pattern, self._derivative_edge_rows, self._derivative_edge_cols, threads=(b * width,), group_size=(1,))
+            self._velocity_derivative_kernel(ctrl.reshape(-1), act.reshape(-1) if meta.na else self._dummy, w['act_dot'], kin['length'].reshape(-1), kin['velocity'].reshape(-1), w['force'], kin['moment'].reshape(-1), self._gaintype, self._gainprm, self._biastype, self._biasprm, self._dyntype, self._dynprm, self._actadr, self._actnum, self._actearly, self._actlimited, self._actrange, self._group, self._forcelimited, self._forcerange, self._lengthrange, self._acc0, self._derivative_dims, self._dt, derivative.reshape(-1), self._derivative_pattern, self._derivative_edge_rows, self._derivative_edge_cols, threads=(b * width,), group_size=(min(64, max(b * width, 1)),))
             if sparse:
                 return derivative
             return w['velocity_derivative'][:b * meta.nv * meta.nv].reshape(b, meta.nv, meta.nv)
 
     def _copy_world_mask(self, dims, offset, world_mask):
         """Set a prepared per-world predicate suffix in an existing ABI tensor."""
+        key = id(dims)
         if world_mask is None:
-            dims[offset:].fill_(1)
+            if key in self._dirty_world_masks:
+                dims[offset:].fill_(1)
+                self._dirty_world_masks.discard(key)
             return
         torch = self._torch
         if not isinstance(world_mask, torch.Tensor) or world_mask.dtype != torch.int32 or world_mask.device.type != 'mps' or (tuple(world_mask.shape) != (self.batch_size,)) or (not world_mask.is_contiguous()):
             raise ValueError('world_mask must be contiguous int32 MPS with shape (batch_size,)')
         dims[offset:].copy_(world_mask)
+        self._dirty_world_masks.add(key)
 
     def advance(self, act, act_dot, velocity):
         """Integrate activations one Euler step with exact slot forms; returns borrowed view."""
@@ -1305,7 +1312,7 @@ class MetalActuators:
         self._check(act_dot, 'act_dot', (b, na))
         self._check(velocity, 'velocity', (b, nu))
         w = self._ws
-        self._adv_kernel(act.reshape(-1), act_dot.reshape(-1), velocity.reshape(-1), self._dyntype, self._dynprm, self._gainprm, self._biasprm, self._actadr, self._actnum, self._actlimited, self._actrange, self._group, self._adv_dims, self._dt, w['act_next'], threads=(b,), group_size=(1,))
+        self._adv_kernel(act.reshape(-1), act_dot.reshape(-1), velocity.reshape(-1), self._dyntype, self._dynprm, self._gainprm, self._biasprm, self._actadr, self._actnum, self._actlimited, self._actrange, self._group, self._adv_dims, self._dt, w['act_next'], threads=(b,), group_size=(min(64, max(b, 1)),))
         return w['act_next'].reshape(b, na)
 
 def advance_bristle_exact(act_z, act_dot_z, velocity, f_c, f_s, v_s, sigma0, h):

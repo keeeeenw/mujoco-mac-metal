@@ -317,6 +317,8 @@ class MetalTransmissions:
         self._position_length = _original013_create('_position_length', torch.empty((self.batch_size, max(self._meta.nu, 1)), dtype=torch.float32, device=self._device) if self.batch_size is not None else None)
         self._position_context_epoch = 0
         self._position_kernel = self._library.cache_scalar_transmission_position
+        self._dirty_world_masks = set()
+        self._last_sleep_filter = 0
 
     def _ensure_batch(self, batch, *, position_context=False):
         if self.batch_size is not None and int(batch) != self.batch_size:
@@ -345,7 +347,7 @@ class MetalTransmissions:
         self._copy_mask(self._position_dims, 4, world_mask)
         if self._meta.nu:
             self._position_dims[3] = batch
-            self._position_kernel(qpos.reshape(-1) if self._meta.nq else self._dummy, self._length_map, self._position_length.reshape(-1), self._position_dims, threads=(batch,), group_size=(1,))
+            self._position_kernel(qpos.reshape(-1) if self._meta.nq else self._dummy, self._length_map, self._position_length.reshape(-1), self._position_dims, threads=(batch,), group_size=(min(64, max(batch, 1)),))
         self._position_context_epoch += 1
         return {'length': self._position_length, 'moment_map': self._moment_map, '_owner': self, '_epoch': self._position_context_epoch}
 
@@ -405,16 +407,22 @@ class MetalTransmissions:
             position_length = self._position_length.reshape(-1)
             dims = self._cached_dims
         self._copy_mask(dims, 8, world_mask)
-        self._sleep_filter.fill_(int(sleep_filter))
-        self._kernel(qpos.reshape(-1) if self._meta.nq else self._dummy, qvel.reshape(-1) if self._meta.nv else self._dummy, ctrl.reshape(-1) if self._meta.nu else self._dummy, self._length_map, self._moment_map, self._gaintype, self._gainprm, self._bias_enabled, self._biasprm, self._ctrl_limited, self._ctrl_range, self._force_limited, self._force_range, self._group, dims, self._actuator_treeids, self._actuator_treenum, tree_awake.reshape(-1) if sleep_filter else self._dummy_int, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_count, self._sleep_filter, output.reshape(-1) if self._meta.nv else self._dummy, force.reshape(-1) if self._meta.nu else self._dummy, position_length, gravcomp_values, self._jnt_actgravcomp, self._jnt_dofadr, self._jnt_type, self._gravcomp_dims, threads=(batch,), group_size=(1,))
+        if self._last_sleep_filter != int(sleep_filter):
+            self._sleep_filter.fill_(int(sleep_filter))
+            self._last_sleep_filter = int(sleep_filter)
+        self._kernel(qpos.reshape(-1) if self._meta.nq else self._dummy, qvel.reshape(-1) if self._meta.nv else self._dummy, ctrl.reshape(-1) if self._meta.nu else self._dummy, self._length_map, self._moment_map, self._gaintype, self._gainprm, self._bias_enabled, self._biasprm, self._ctrl_limited, self._ctrl_range, self._force_limited, self._force_range, self._group, dims, self._actuator_treeids, self._actuator_treenum, tree_awake.reshape(-1) if sleep_filter else self._dummy_int, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_count, self._sleep_filter, output.reshape(-1) if self._meta.nv else self._dummy, force.reshape(-1) if self._meta.nu else self._dummy, position_length, gravcomp_values, self._jnt_actgravcomp, self._jnt_dofadr, self._jnt_type, self._gravcomp_dims, threads=(batch,), group_size=(min(64, max(batch, 1)),))
         self._last_force = force
         return output
 
     def _copy_mask(self, dims, offset, world_mask):
+        key = id(dims)
         if world_mask is None:
-            dims[offset:].fill_(1)
+            if key in self._dirty_world_masks:
+                dims[offset:].fill_(1)
+                self._dirty_world_masks.discard(key)
             return
         torch = self._torch
         if not isinstance(world_mask, torch.Tensor) or world_mask.dtype != torch.int32 or world_mask.device.type != 'mps' or (tuple(world_mask.shape) != (dims.numel() - offset,)) or (not world_mask.is_contiguous()):
             raise ValueError('world_mask must be contiguous int32 MPS with shape (batch_size,)')
         dims[offset:].copy_(world_mask)
+        self._dirty_world_masks.add(key)

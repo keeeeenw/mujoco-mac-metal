@@ -162,7 +162,9 @@ kernel void assemble_cfrc_ext(
   // the appended batch selector uses 1=compute and 0=preserve.
   uint batch=uint(dims[0]), nbody=uint(dims[1]);
   uint neq=uint(dims[2]), nc=uint(dims[3]);
-  uint has_xfrc=uint(dims[5]), nr=uint(dims[6]), S=uint(dims[7]);
+  int raw_S=dims[7];
+  uint has_xfrc=uint(dims[5]), nr=uint(dims[6]), S=uint(abs(raw_S));
+  uint lam_plane=raw_S<0 ? 3*nr : nr*nr+3*nr;
   if (world>=batch) return;
   if (dims[8+int(world)] == 0) return;
   uint b3=world*nbody*3, b6=world*nbody*6;
@@ -269,14 +271,14 @@ kernel void assemble_cfrc_ext(
     int et=eq_meta[e*4+0];
     if (et!=0 && et!=1) continue;
     int row0=eq_rowadr[e];
-    float3 F=float3(lam_all[world*S+nr*nr+3*nr+uint(row0)],
-                    lam_all[world*S+nr*nr+3*nr+uint(row0)+1],
-                    lam_all[world*S+nr*nr+3*nr+uint(row0)+2]);
+    float3 F=float3(lam_all[world*S+lam_plane+uint(row0)],
+                    lam_all[world*S+lam_plane+uint(row0)+1],
+                    lam_all[world*S+lam_plane+uint(row0)+2]);
     float3 T=float3(0.0f);
     if (et==1) {
-      T=float3(lam_all[world*S+nr*nr+3*nr+uint(row0)+3],
-               lam_all[world*S+nr*nr+3*nr+uint(row0)+4],
-               lam_all[world*S+nr*nr+3*nr+uint(row0)+5]);
+      T=float3(lam_all[world*S+lam_plane+uint(row0)+3],
+               lam_all[world*S+lam_plane+uint(row0)+4],
+               lam_all[world*S+lam_plane+uint(row0)+5]);
     }
     int ot=eq_meta[e*4+1], o1=eq_meta[e*4+2], o2=eq_meta[e*4+3];
     // Body 1 (adds).
@@ -635,7 +637,9 @@ kernel void evaluate_acc_sensors(
   uint batch=uint(dims[0]), nsensor=uint(dims[1]), ndata=uint(dims[2]);
   device const float* cacc_low=cacc+batch*uint(dims[10])*6;
   device float* output_low=output+batch*ndata;
-  uint nr=uint(dims[3]), S=uint(dims[4]);
+  int raw_S=dims[4];
+  uint nr=uint(dims[3]), S=uint(abs(raw_S));
+  uint lam_plane=raw_S<0 ? 3*nr : nr*nr+3*nr;
   uint nu=uint(dims[6]), nv=uint(dims[8]);
   uint nbody=uint(dims[10]), nsite=uint(dims[12]);
   uint ACC=3;
@@ -676,8 +680,8 @@ kernel void evaluate_acc_sensors(
     int row = typ==22 ? jnt_map[objid*3+0] : ten_lim_row[objid*2+0];
     int row2 = typ==22 ? jnt_map[objid*3+1] : ten_lim_row[objid*2+1];
     // Pinned reads the first active row; retained lam is 0 for inactive.
-    float f0 = row>=0 ? lam_all[world*S+nr*nr+3*nr+uint(row)] : 0.0f;
-    float f1 = row2>=0 ? lam_all[world*S+nr*nr+3*nr+uint(row2)] : 0.0f;
+    float f0 = row>=0 ? lam_all[world*S+lam_plane+uint(row)] : 0.0f;
+    float f1 = row2>=0 ? lam_all[world*S+lam_plane+uint(row2)] : 0.0f;
     value[0] = f0!=0.0f ? f0 : f1;
   } else if (typ==1) {
     // Accelerometer: site spatial acceleration in site frame (pinned
@@ -814,4 +818,113 @@ kernel void evaluate_acc_sensors(
     for (uint j=0;j<dim && j<6;++j) output_low[base+j]=0.0f;
   }
   for (uint j=0;j<dim && j<6;j++) output[base+j]=value[j];
+}
+
+// Fast hardware-float32 forward spatial acceleration pass for ACC sensors
+// that do not read cfrc_int (e.g. accelerometer, frame accelerations).
+kernel void rne_cacc_only_fast_f32(
+    device const float* qvel [[buffer(0)]],
+    device const float* qacc [[buffer(1)]],
+    device const float* cvel [[buffer(2)]],
+    device const int* body_tree [[buffer(3)]],
+    device const int* body_jnt [[buffer(4)]],
+    device const int* jnt_type [[buffer(5)]],
+    device const int* jnt_dofadr [[buffer(6)]],
+    device const float* joint_anchor [[buffer(7)]],
+    device const float* joint_axis [[buffer(8)]],
+    device const float* body_quat [[buffer(9)]],
+    device const float* root_com [[buffer(10)]],
+    device float* cacc [[buffer(11)]],
+    device float* scom_out [[buffer(12)]],
+    constant int* dims [[buffer(13)]],
+    device const float* gravity [[buffer(14)]],
+    uint world [[thread_position_in_grid]]) {
+  uint batch = uint(dims[0]), nbody = uint(dims[1]), nv = uint(dims[2]), njnt = uint(dims[3]);
+  if (world >= batch) return;
+  uint vb = world * nv, b3 = world * nbody * 3, b6 = world * nbody * 6;
+  device float* cacc_low = cacc + batch * nbody * 6;
+
+  for (uint b = 0; b < nbody; ++b) {
+    uint r = uint(body_tree[b * 2 + 1]);
+    float3 rc = r3(root_com, b3 + r * 3);
+    scom_out[b3 + b * 3 + 0] = rc.x;
+    scom_out[b3 + b * 3 + 1] = rc.y;
+    scom_out[b3 + b * 3 + 2] = rc.z;
+  }
+
+  float3 wg = dims[4] == 0 ? -float3(gravity[0], gravity[1], gravity[2]) : float3(0.0f);
+  for (uint k = 0; k < 6; ++k) {
+    cacc[b6 + k] = 0.0f;
+    cacc_low[b6 + k] = 0.0f;
+  }
+  cacc[b6 + 3] = wg.x; cacc[b6 + 4] = wg.y; cacc[b6 + 5] = wg.z;
+
+  for (uint b = 1; b < nbody; ++b) {
+    uint p = uint(body_tree[b * 2 + 0]);
+    uint root = uint(body_tree[b * 2 + 1]);
+    float3 cw = r3(cvel, b6 + p * 6), cv = r3(cvel, b6 + p * 6 + 3);
+    float3 ca = r3(cacc, b6 + p * 6), cl = r3(cacc, b6 + p * 6 + 3);
+    float3 com = r3(root_com, b3 + root * 3);
+    int ja = body_jnt[b * 4 + 0], jn = body_jnt[b * 4 + 1];
+    for (int j = 0; j < jn; ++j) {
+      int jj = ja + j;
+      int jt = jnt_type[jj];
+      int dd = jnt_dofadr[jj];
+      float3 anchor = r3(joint_anchor, (world * njnt + uint(jj)) * 3);
+      float3 axis = r3(joint_axis, (world * njnt + uint(jj)) * 3);
+      float3 off = com - anchor;
+      if (jt == 2 || jt == 3) {
+        float3 Sa = jt == 3 ? axis : float3(0.0f);
+        float3 Sl = jt == 3 ? cross(axis, off) : axis;
+        float qv = qvel[vb + uint(dd)], qa = qacc[vb + uint(dd)];
+        float3 cda, cdl;
+        cross_motion(cw, cv, Sa, Sl, cda, cdl);
+        ca += cda * qv + Sa * qa;
+        cl += cdl * qv + Sl * qa;
+        cw += Sa * qv;
+        cv += Sl * qv;
+      } else if (jt == 1 || jt == 0) {
+        float4 q = rqunit(r4(body_quat, (world * nbody + b) * 4));
+        int r0 = jt == 0 ? dd + 3 : dd;
+        float3 cw0 = cw, cv0 = cv;
+        if (jt == 0) {
+          for (int k = 0; k < 3; ++k) {
+            cv0[k] += qvel[vb + uint(dd + k)];
+            cl[k] += qacc[vb + uint(dd + k)];
+          }
+          cw = cw0;
+          float3 cda, cdl;
+          for (int k = 0; k < 3; ++k) {
+            float3 ax = rmat_col(q, k);
+            float3 ax_off = cross(ax, off);
+            float qv = qvel[vb + uint(r0 + k)], qa = qacc[vb + uint(r0 + k)];
+            cross_motion(cw0, cv0, ax, ax_off, cda, cdl);
+            ca += cda * qv + ax * qa;
+            cl += cdl * qv + ax_off * qa;
+            cw += ax * qv;
+            cv += ax_off * qv;
+          }
+        } else {
+          for (int k = 0; k < 3; ++k) {
+            float3 ax = rmat_col(q, k);
+            float3 ax_off = cross(ax, off);
+            float qv = qvel[vb + uint(r0 + k)], qa = qacc[vb + uint(r0 + k)];
+            float3 cda, cdl;
+            cross_motion(cw0, cv0, ax, ax_off, cda, cdl);
+            ca += cda * qv + ax * qa;
+            cl += cdl * qv + ax_off * qa;
+          }
+          for (int k = 0; k < 3; ++k) {
+            float3 ax = rmat_col(q, k);
+            float qv = qvel[vb + uint(r0 + k)];
+            cw += ax * qv;
+            cv += cross(ax, off) * qv;
+          }
+        }
+      }
+    }
+    cacc[b6 + b * 6 + 0] = ca.x; cacc[b6 + b * 6 + 1] = ca.y; cacc[b6 + b * 6 + 2] = ca.z;
+    cacc[b6 + b * 6 + 3] = cl.x; cacc[b6 + b * 6 + 4] = cl.y; cacc[b6 + b * 6 + 5] = cl.z;
+    for (uint k = 0; k < 6; ++k) cacc_low[b6 + b * 6 + k] = 0.0f;
+  }
 }

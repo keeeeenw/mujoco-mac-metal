@@ -50,7 +50,9 @@ kernel void publish_component_solution(
     uint world [[thread_position_in_grid]]) {
   int nv=dims[0], capacity=dims[1], batch=dims[2], rhs=rhs_index[0];
   if (int(world) >= batch || world_mask[world] == 0) return;
-  int source_base=int(world)*capacity*nv+rhs*nv;
+  int source_base = rhs < 0
+      ? int(world) * max(nv, 1)
+      : int(world)*capacity*nv+rhs*nv;
   int target_base=int(world)*nv;
   for (int i=0; i<nv; ++i) {
     target[target_base+i]=source[source_base+i];
@@ -776,6 +778,438 @@ kernel void apply_component_mass_pair(
     } else {
       output_hi[base+dof_i]=sum.hi;
       output_low[base+dof_i]=sum.lo;
+    }
+  }
+}
+
+// Fast threadgroup-parallel hardware-float32 Cholesky / descending LDL^T for
+// single-RHS RL stepping (fast_math=True, all DOFs awake, zero double-float
+// refinement, on-chip SRAM for width <= 64).
+kernel void solve_components_fast_f32(
+    device const float* mass_blocks [[buffer(0)]],
+    device const float* tendon_armature_blocks [[buffer(1)]],
+    device const float* rhs [[buffer(2)]],
+    device const int* component_layout [[buffer(3)]],
+    device float* factor_fallback [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    device int* status [[buffer(6)]],
+    constant int* dims [[buffer(7)]],
+    device const float* diagonal_add [[buffer(8)]],
+    constant int& flags [[buffer(9)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+  int nv = dims[0], ncomponent = dims[1], batch = dims[2], nnz = dims[3];
+  if (ncomponent <= 0 || int(tg_id) >= batch * ncomponent) return;
+  int world = int(tg_id) / ncomponent;
+  int component = int(tg_id) % ncomponent;
+  int dof_base = ncomponent + 1;
+  int mass_offset_base = dof_base + max(nv, 1);
+  int begin = component_layout[component];
+  int end = component_layout[component + 1];
+  int width = end - begin;
+  int block_offset = component_layout[mass_offset_base + component];
+  int mass_base = world * nnz + block_offset;
+  int rhs_base = world * nv;
+  int out_base = world * max(nv, 1);
+  int comp_idx = world * ncomponent + component;
+
+  bool use_ldlt = (flags & 1) != 0;
+  bool has_arm = (flags & 2) != 0;
+  bool has_diag = (flags & 4) != 0;
+
+  if (width <= 0) {
+    if (lane == 0) status[comp_idx] = 0;
+    return;
+  }
+
+  threadgroup float smem_H[64 * 64];
+  threadgroup float smem_x[64];
+  threadgroup int tg_fail;
+
+  if (lane == 0) {
+    tg_fail = 0;
+    status[comp_idx] = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (width <= 64) {
+    int w2 = width * width;
+    for (int idx = int(lane); idx < w2; idx += 32) {
+      int i = idx / width;
+      int j = idx % width;
+      int g_ij = mass_base + i * width + j;
+      int g_ji = mass_base + j * width + i;
+      float v_ij = mass_blocks[g_ij] + (has_arm ? tendon_armature_blocks[g_ij] : 0.0f);
+      float v_ji = mass_blocks[g_ji] + (has_arm ? tendon_armature_blocks[g_ji] : 0.0f);
+      float val = 0.5f * (v_ij + v_ji);
+      if (i == j && has_diag) {
+        int dof_i = component_layout[dof_base + begin + i];
+        val += diagonal_add[world * max(nv, 1) + dof_i];
+      }
+      if (!component_finite(val)) tg_fail = 1;
+      smem_H[idx] = val;
+    }
+    for (int i = int(lane); i < width; i += 32) {
+      int dof_i = component_layout[dof_base + begin + i];
+      float rv = rhs[rhs_base + dof_i];
+      if (!component_finite(rv)) tg_fail = 1;
+      smem_x[i] = rv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tg_fail == 0) {
+      if (!use_ldlt) {
+        for (int k = 0; k < width; ++k) {
+          if (lane == 0) {
+            float d = smem_H[k * width + k];
+            if (!component_finite(d) || !(d > 0.0f)) tg_fail = 1;
+            else smem_H[k * width + k] = sqrt(d);
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (tg_fail != 0) break;
+          float inv_p = 1.0f / smem_H[k * width + k];
+          for (int i = k + 1 + int(lane); i < width; i += 32) {
+            smem_H[i * width + k] *= inv_p;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          int rem = width - (k + 1);
+          int r2 = rem * rem;
+          for (int idx = int(lane); idx < r2; idx += 32) {
+            int ii = (k + 1) + idx / rem;
+            int jj = (k + 1) + idx % rem;
+            if (ii >= jj) {
+              smem_H[ii * width + jj] -= smem_H[ii * width + k] * smem_H[jj * width + k];
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tg_fail == 0 && lane == 0) {
+          for (int i = 0; i < width; ++i) {
+            float v = smem_x[i];
+            for (int j = 0; j < i; ++j) v -= smem_H[i * width + j] * smem_x[j];
+            v /= smem_H[i * width + i];
+            if (!component_finite(v)) { tg_fail = 1; break; }
+            smem_x[i] = v;
+          }
+          for (int i = width - 1; i >= 0 && tg_fail == 0; --i) {
+            float v = smem_x[i];
+            for (int j = i + 1; j < width; ++j) v -= smem_H[j * width + i] * smem_x[j];
+            v /= smem_H[i * width + i];
+            if (!component_finite(v)) { tg_fail = 1; break; }
+            smem_x[i] = v;
+          }
+        }
+      } else {
+        for (int k = width - 1; k >= 0; --k) {
+          float diag = smem_H[k * width + k];
+          if (!component_finite(diag) || diag == 0.0f) {
+            if (lane == 0) tg_fail = 1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            break;
+          }
+          float inv_d = 1.0f / diag;
+          int k2 = k * k;
+          for (int idx = int(lane); idx < k2; idx += 32) {
+            int i = idx / k;
+            int j = idx % k;
+            if (j <= i) {
+              smem_H[i * width + j] -= (smem_H[k * width + i] * inv_d) * smem_H[k * width + j];
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (int j = int(lane); j < k; j += 32) {
+            smem_H[k * width + j] *= inv_d;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tg_fail == 0 && lane == 0) {
+          for (int i = width - 1; i >= 0; --i) {
+            float v = smem_x[i];
+            for (int j = 0; j < i; ++j) smem_x[j] -= smem_H[i * width + j] * v;
+          }
+          for (int i = 0; i < width; ++i) {
+            float v = smem_x[i] / smem_H[i * width + i];
+            if (!component_finite(v)) { tg_fail = 1; break; }
+            smem_x[i] = v;
+          }
+          for (int i = 0; i < width && tg_fail == 0; ++i) {
+            float v = smem_x[i];
+            for (int j = 0; j < i; ++j) v -= smem_H[i * width + j] * smem_x[j];
+            if (!component_finite(v)) { tg_fail = 1; break; }
+            smem_x[i] = v;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tg_fail != 0) {
+      if (lane == 0) status[comp_idx] = 1;
+      for (int i = int(lane); i < width; i += 32) {
+        output[out_base + component_layout[dof_base + begin + i]] = 0.0f;
+      }
+    } else {
+      for (int i = int(lane); i < width; i += 32) {
+        output[out_base + component_layout[dof_base + begin + i]] = smem_x[i];
+      }
+    }
+    return;
+  }
+
+  // Fallback for huge single components (width > 64) using device factor buffer.
+  device float* F = factor_fallback + mass_base;
+  int w2 = width * width;
+  for (int idx = int(lane); idx < w2; idx += 32) {
+    int i = idx / width, j = idx % width;
+    int g_ij = mass_base + i * width + j, g_ji = mass_base + j * width + i;
+    float v_ij = mass_blocks[g_ij] + (has_arm ? tendon_armature_blocks[g_ij] : 0.0f);
+    float v_ji = mass_blocks[g_ji] + (has_arm ? tendon_armature_blocks[g_ji] : 0.0f);
+    float val = 0.5f * (v_ij + v_ji);
+    if (i == j && has_diag) val += diagonal_add[world * max(nv, 1) + component_layout[dof_base + begin + i]];
+    if (!component_finite(val)) tg_fail = 1;
+    F[idx] = val;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0 && tg_fail == 0) {
+    for (int i = 0; i < width; ++i) {
+      int dof_i = component_layout[dof_base + begin + i];
+      output[out_base + dof_i] = rhs[rhs_base + dof_i];
+    }
+    if (!use_ldlt) {
+      for (int k = 0; k < width; ++k) {
+        float d = F[k * width + k];
+        for (int p = 0; p < k; ++p) d -= F[k * width + p] * F[k * width + p];
+        if (!component_finite(d) || !(d > 0.0f)) { tg_fail = 1; break; }
+        float piv = sqrt(d);
+        F[k * width + k] = piv;
+        for (int i = k + 1; i < width; ++i) {
+          float v = F[i * width + k];
+          for (int p = 0; p < k; ++p) v -= F[i * width + p] * F[k * width + p];
+          F[i * width + k] = v / piv;
+        }
+      }
+      for (int i = 0; i < width && tg_fail == 0; ++i) {
+        int di = component_layout[dof_base + begin + i];
+        float v = output[out_base + di];
+        for (int j = 0; j < i; ++j) v -= F[i * width + j] * output[out_base + component_layout[dof_base + begin + j]];
+        output[out_base + di] = v / F[i * width + i];
+      }
+      for (int i = width - 1; i >= 0 && tg_fail == 0; --i) {
+        int di = component_layout[dof_base + begin + i];
+        float v = output[out_base + di];
+        for (int j = i + 1; j < width; ++j) v -= F[j * width + i] * output[out_base + component_layout[dof_base + begin + j]];
+        output[out_base + di] = v / F[i * width + i];
+      }
+    } else {
+      for (int k = width - 1; k >= 0; --k) {
+        float diag = F[k * width + k];
+        if (!component_finite(diag) || diag == 0.0f) { tg_fail = 1; break; }
+        for (int i = k - 1; i >= 0; --i) {
+          float mult = F[k * width + i] / diag;
+          for (int j = 0; j <= i; ++j) F[i * width + j] -= mult * F[k * width + j];
+        }
+        for (int j = 0; j < k; ++j) F[k * width + j] /= diag;
+      }
+      for (int i = width - 1; i >= 0 && tg_fail == 0; --i) {
+        int di = component_layout[dof_base + begin + i];
+        float v = output[out_base + di];
+        for (int j = 0; j < i; ++j) output[out_base + component_layout[dof_base + begin + j]] -= F[i * width + j] * v;
+      }
+      for (int i = 0; i < width && tg_fail == 0; ++i) {
+        int di = component_layout[dof_base + begin + i];
+        output[out_base + di] /= F[i * width + i];
+      }
+      for (int i = 0; i < width && tg_fail == 0; ++i) {
+        int di = component_layout[dof_base + begin + i];
+        float v = output[out_base + di];
+        for (int j = 0; j < i; ++j) v -= F[i * width + j] * output[out_base + component_layout[dof_base + begin + j]];
+        output[out_base + di] = v;
+      }
+    }
+    if (tg_fail != 0) {
+      status[comp_idx] = 1;
+      for (int i = 0; i < width; ++i) output[out_base + component_layout[dof_base + begin + i]] = 0.0f;
+    }
+  }
+}
+
+// Fused block-sparse (M + arm - dt * D_sym) x = rhs descending LDL^T solver
+// for mjINT_IMPLICITFAST when all D edges reside within component mass blocks.
+kernel void solve_effective_components_fast_f32(
+    device const float* mass_blocks [[buffer(0)]],
+    device const float* tendon_armature_blocks [[buffer(1)]],
+    device const float* rhs [[buffer(2)]],
+    device const float* edge_values [[buffer(3)]],
+    device const int* comp_edge_offsets [[buffer(4)]],
+    device const int* comp_edge_meta [[buffer(5)]],
+    device const int* component_layout [[buffer(6)]],
+    device float* factor_fallback [[buffer(7)]],
+    device float* output [[buffer(8)]],
+    device int* world_status [[buffer(9)]],
+    constant int* dims [[buffer(10)]],
+    constant float& dt [[buffer(11)]],
+    constant int& flags [[buffer(12)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+  int nv = dims[0], ncomponent = dims[1], batch = dims[2], nnz = dims[3];
+  int edge_stride = max(dims[5], 1);
+  if (ncomponent <= 0 || int(tg_id) >= batch * ncomponent) return;
+  int world = int(tg_id) / ncomponent;
+  int component = int(tg_id) % ncomponent;
+  int dof_base = ncomponent + 1;
+  int mass_offset_base = dof_base + max(nv, 1);
+  int begin = component_layout[component];
+  int end = component_layout[component + 1];
+  int width = end - begin;
+  int block_offset = component_layout[mass_offset_base + component];
+  int mass_base = world * nnz + block_offset;
+  int rhs_base = world * nv;
+  int out_base = world * max(nv, 1);
+  int edge_base = world * edge_stride;
+  bool has_arm = (flags & 1) != 0;
+
+  if (width <= 0) return;
+
+  int e_begin = comp_edge_offsets[component];
+  int e_end = comp_edge_offsets[component + 1];
+
+  if (width <= 64) {
+    threadgroup float smem_H[64 * 64];
+    threadgroup float smem_x[64];
+    threadgroup int tg_fail;
+    if (lane == 0) tg_fail = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int w2 = width * width;
+    for (int idx = int(lane); idx < w2; idx += 32) {
+      int i = idx / width, j = idx % width;
+      int g_ij = mass_base + i * width + j, g_ji = mass_base + j * width + i;
+      float v_ij = mass_blocks[g_ij] + (has_arm ? tendon_armature_blocks[g_ij] : 0.0f);
+      float v_ji = mass_blocks[g_ji] + (has_arm ? tendon_armature_blocks[g_ji] : 0.0f);
+      float val = 0.5f * (v_ij + v_ji);
+      if (!component_finite(val)) tg_fail = 1;
+      smem_H[idx] = val;
+    }
+    for (int i = int(lane); i < width; i += 32) {
+      int dof_i = component_layout[dof_base + begin + i];
+      float rv = rhs[rhs_base + dof_i];
+      if (!component_finite(rv)) tg_fail = 1;
+      smem_x[i] = rv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int e = e_begin + int(lane); e < e_end; e += 32) {
+      int ij = comp_edge_meta[2 * e];
+      int slot = comp_edge_meta[2 * e + 1];
+      float dv = edge_values[edge_base + slot];
+      if (!component_finite(dv)) tg_fail = 1;
+      else smem_H[ij] -= dt * dv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tg_fail == 0) {
+      for (int k = width - 1; k >= 0; --k) {
+        float diag = smem_H[k * width + k];
+        if (!component_finite(diag) || diag == 0.0f) {
+          if (lane == 0) tg_fail = 1;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          break;
+        }
+        float inv_d = 1.0f / diag;
+        int k2 = k * k;
+        for (int idx = int(lane); idx < k2; idx += 32) {
+          int i = idx / k, j = idx % k;
+          if (j <= i) {
+            smem_H[i * width + j] -= (smem_H[k * width + i] * inv_d) * smem_H[k * width + j];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = int(lane); j < k; j += 32) {
+          smem_H[k * width + j] *= inv_d;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      if (tg_fail == 0 && lane == 0) {
+        for (int i = width - 1; i >= 0; --i) {
+          float v = smem_x[i];
+          for (int j = 0; j < i; ++j) smem_x[j] -= smem_H[i * width + j] * v;
+        }
+        for (int i = 0; i < width; ++i) {
+          float v = smem_x[i] / smem_H[i * width + i];
+          if (!component_finite(v)) { tg_fail = 1; break; }
+          smem_x[i] = v;
+        }
+        for (int i = 0; i < width && tg_fail == 0; ++i) {
+          float v = smem_x[i];
+          for (int j = 0; j < i; ++j) v -= smem_H[i * width + j] * smem_x[j];
+          if (!component_finite(v)) { tg_fail = 1; break; }
+          smem_x[i] = v;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tg_fail != 0) {
+      if (lane == 0) world_status[world] = 1;
+      for (int i = int(lane); i < width; i += 32) {
+        output[out_base + component_layout[dof_base + begin + i]] = 0.0f;
+      }
+    } else {
+      for (int i = int(lane); i < width; i += 32) {
+        output[out_base + component_layout[dof_base + begin + i]] = smem_x[i];
+      }
+    }
+    return;
+  }
+
+  // Fallback for width > 64 using device factor buffer.
+  device float* F = factor_fallback + mass_base;
+  int w2 = width * width;
+  for (int idx = int(lane); idx < w2; idx += 32) {
+    int i = idx / width, j = idx % width;
+    int g_ij = mass_base + i * width + j, g_ji = mass_base + j * width + i;
+    float v_ij = mass_blocks[g_ij] + (has_arm ? tendon_armature_blocks[g_ij] : 0.0f);
+    float v_ji = mass_blocks[g_ji] + (has_arm ? tendon_armature_blocks[g_ji] : 0.0f);
+    F[idx] = 0.5f * (v_ij + v_ji);
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  for (int e = e_begin + int(lane); e < e_end; e += 32) {
+    F[comp_edge_meta[2 * e]] -= dt * edge_values[edge_base + comp_edge_meta[2 * e + 1]];
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  if (lane == 0) {
+    bool fail = false;
+    for (int i = 0; i < width; ++i) {
+      int di = component_layout[dof_base + begin + i];
+      output[out_base + di] = rhs[rhs_base + di];
+    }
+    for (int k = width - 1; k >= 0; --k) {
+      float diag = F[k * width + k];
+      if (!component_finite(diag) || diag == 0.0f) { fail = true; break; }
+      for (int i = k - 1; i >= 0; --i) {
+        float mult = F[k * width + i] / diag;
+        for (int j = 0; j <= i; ++j) F[i * width + j] -= mult * F[k * width + j];
+      }
+      for (int j = 0; j < k; ++j) F[k * width + j] /= diag;
+    }
+    for (int i = width - 1; i >= 0 && !fail; --i) {
+      int di = component_layout[dof_base + begin + i];
+      float v = output[out_base + di];
+      for (int j = 0; j < i; ++j) output[out_base + component_layout[dof_base + begin + j]] -= F[i * width + j] * v;
+    }
+    for (int i = 0; i < width && !fail; ++i) {
+      int di = component_layout[dof_base + begin + i];
+      output[out_base + di] /= F[i * width + i];
+    }
+    for (int i = 0; i < width && !fail; ++i) {
+      int di = component_layout[dof_base + begin + i];
+      float v = output[out_base + di];
+      for (int j = 0; j < i; ++j) v -= F[i * width + j] * output[out_base + component_layout[dof_base + begin + j]];
+      output[out_base + di] = v;
+    }
+    if (fail) {
+      world_status[world] = 1;
+      for (int i = 0; i < width; ++i) output[out_base + component_layout[dof_base + begin + i]] = 0.0f;
     }
   }
 }

@@ -203,6 +203,7 @@ class MetalRayQueries:
         self._constants = {name: _original013_create('_constants.' + name, torch.as_tensor(np.array(value, copy=True), device=self.device)) for name, value in vars(self.scene).items() if isinstance(value, np.ndarray)}
         self._library = _compile_ray_library(torch)
         self._kernel = self._library.query_scene_rays
+        self._per_ray_kernel = self._library.query_scene_rays_per_ray_exclude
 
     def _tensor(self, value, shape, name):
         torch = self._torch
@@ -213,7 +214,8 @@ class MetalRayQueries:
     def _run_sites_device(self, poses, site_bodyid, sensor_meta, intprm, output, stage_mask, dimensions, pixels, body_tree, body_mass, dummy):
         """Internal stored-sensor entry; consumes the caller's selection and output."""
         c = self._constants
-        self._library.evaluate_site_rays(poses['geom_pos'], poses['geom_quat'], c['metadata'], c['sizes'], c['hull'], c['hull_info'], c['octree'], c['octree_info'], c['sdf_kind'], c['sdf_attributes'], c['sdf_attributes_low'], c['rbound'], poses['site_pos'], poses['site_quat'], site_bodyid, sensor_meta, intprm, output, stage_mask, dimensions, pixels['ray_entries'], pixels['camera_meta'], pixels['camera_values'], poses.get('body_pos', dummy), poses.get('body_quat', dummy), poses.get('inertial_pos', dummy), body_tree, body_mass, threads=(output.shape[0] * pixels['ray_entries'].shape[0],), group_size=(1,))
+        n_threads = output.shape[0] * pixels['ray_entries'].shape[0]
+        self._library.evaluate_site_rays(poses['geom_pos'], poses['geom_quat'], c['metadata'], c['sizes'], c['hull'], c['hull_info'], c['octree'], c['octree_info'], c['sdf_kind'], c['sdf_attributes'], c['sdf_attributes_low'], c['rbound'], poses['site_pos'], poses['site_quat'], site_bodyid, sensor_meta, intprm, output, stage_mask, dimensions, pixels['ray_entries'], pixels['camera_meta'], pixels['camera_values'], poses.get('body_pos', dummy), poses.get('body_quat', dummy), poses.get('inertial_pos', dummy), body_tree, body_mass, threads=(n_threads,), group_size=(min(64, max(n_threads, 1)),))
 
     def run_device(self, poses, origins, vectors, *, geomgroup=None, flg_static=True, bodyexclude=-1, geomid=-1, cutoff=None, multiray=False):
         torch, b, ng = (self._torch, self.batch_size, self.scene.ngeom)
@@ -254,8 +256,64 @@ class MetalRayQueries:
         bound = torch.tensor([limit], dtype=torch.float32, device=self.device)
         c = self._constants
         dummy = torch.zeros(1, device=self.device) if ng == 0 else None
-        self._kernel(poses['geom_pos'] if ng else dummy, poses['geom_quat'] if ng else dummy, c['metadata'], c['sizes'], c['hull'], c['hull_info'], c['octree'], c['octree_info'], c['sdf_kind'], c['sdf_attributes'], c['sdf_attributes_low'], c['rbound'], origins, vectors, filters, bound, dims, distance, hit, normal, status, threads=(b * n,), group_size=(1,))
+        self._kernel(poses['geom_pos'] if ng else dummy, poses['geom_quat'] if ng else dummy, c['metadata'], c['sizes'], c['hull'], c['hull_info'], c['octree'], c['octree_info'], c['sdf_kind'], c['sdf_attributes'], c['sdf_attributes_low'], c['rbound'], origins, vectors, filters, bound, dims, distance, hit, normal, status, threads=(b * n,), group_size=(min(64, max(b * n, 1)),))
         return dict(distance=distance, geomid=hit, normal=normal, status=status)
+
+    def run_fast_per_ray_device(self, geom_pos, geom_quat, origins, vectors, bodyexclude_per_ray, groups_device, *, flg_static=True, out_distance=None, out_normal=None):
+        """Zero-allocation single-dispatch batched ray query with per-ray bodyexclude."""
+        torch, b, ng = (self._torch, self.batch_size, self.scene.ngeom)
+        n = int(vectors.shape[1])
+        fast_ws = getattr(self, '_fast_per_ray_ws', None)
+        if fast_ws is None:
+            fast_ws = {}
+            self._fast_per_ray_ws = fast_ws
+        key = (b, n, int(bool(flg_static)))
+        slot = fast_ws.get(key)
+        if slot is None:
+            slot = {
+                'distance': torch.empty((b, n), dtype=torch.float32, device=self.device),
+                'hit': torch.empty((b, n), dtype=torch.int32, device=self.device),
+                'normal': torch.empty((b, n, 3), dtype=torch.float32, device=self.device),
+                'status': torch.empty((b, n), dtype=torch.int32, device=self.device),
+                'dims': torch.tensor([b, n, ng, int(bool(flg_static)), -1, -1, 0, 0], dtype=torch.int32, device=self.device),
+                'bound': torch.zeros((1,), dtype=torch.float32, device=self.device),
+                'dummy': torch.zeros((1,), dtype=torch.float32, device=self.device),
+            }
+            fast_ws[key] = slot
+        dist_buf = slot['distance'] if out_distance is None else out_distance
+        norm_buf = slot['normal'] if out_normal is None else out_normal
+        if n == 0:
+            return (dist_buf, norm_buf)
+        c = self._constants
+        dummy = slot['dummy']
+        total = b * n
+        self._per_ray_kernel(
+            geom_pos if ng else dummy,
+            geom_quat if ng else dummy,
+            c['metadata'],
+            c['sizes'],
+            c['hull'],
+            c['hull_info'],
+            c['octree'],
+            c['octree_info'],
+            c['sdf_kind'],
+            c['sdf_attributes'],
+            c['sdf_attributes_low'],
+            c['rbound'],
+            origins,
+            vectors,
+            groups_device,
+            slot['bound'],
+            slot['dims'],
+            dist_buf,
+            slot['hit'],
+            norm_buf,
+            slot['status'],
+            bodyexclude_per_ray,
+            threads=(total,),
+            group_size=(min(64, max(total, 1)),),
+        )
+        return (dist_buf, norm_buf)
 
 class MetalRayPrimitives:
     """Batched pinned ``mju_rayGeom`` math with explicit, caller-supplied poses.

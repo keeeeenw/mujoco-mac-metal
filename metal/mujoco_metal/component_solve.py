@@ -375,6 +375,7 @@ class MetalComponentMassSolver:
         self.model = model
         self.nv = int(model.nv)
         self.ncomponent, self.nnz, packed = _component_layout_array(layout, self.nv)
+        self._packed_host = np.array(packed, dtype=np.int32, copy=True)
         self.batch_size = batch_size
         self.rhs_capacity = rhs_capacity
         self._workspace_sizes = component_solver_workspace_sizes(batch=batch_size, nv=self.nv, ncomponent=self.ncomponent, nnz=self.nnz, rhs_capacity=rhs_capacity, layout_size=packed.size)
@@ -491,11 +492,93 @@ class MetalComponentMassSolver:
         self._phase.fill_(2)
         output, output_low = (self._workspace['output'], self._workspace['output_low'])
         status, workspace = (self._workspace['status'], self._workspace)
+        tg_b = min(64, max(self.batch_size, 1))
+        tg_comp = min(64, max(self.batch_size * self.ncomponent, 1))
         if self.nv:
-            self._library.build_dof_awake_mask(dof_ids.reshape(-1), counts.reshape(-1), workspace['dof_mask'].reshape(-1), self._dims, world_mask, threads=(self.batch_size,), group_size=(1,))
+            self._library.build_dof_awake_mask(dof_ids.reshape(-1), counts.reshape(-1), workspace['dof_mask'].reshape(-1), self._dims, world_mask, threads=(self.batch_size,), group_size=(tg_b,))
         if self.ncomponent:
-            self._library.factor_apply_components(mass_blocks.reshape(-1), tendon_armature_blocks.reshape(-1), rhs.reshape(-1), workspace['dof_mask'].reshape(-1), self._component_layout, workspace['factor'], output.reshape(-1), status.reshape(-1), self._dims, diagonal_add.reshape(-1), self._allow_indefinite, self._phase, status.reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), world_mask.reshape(-1), mass_blocks_low.reshape(-1), tendon_armature_blocks_low.reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(1,))
+            self._library.factor_apply_components(mass_blocks.reshape(-1), tendon_armature_blocks.reshape(-1), rhs.reshape(-1), workspace['dof_mask'].reshape(-1), self._component_layout, workspace['factor'], output.reshape(-1), status.reshape(-1), self._dims, diagonal_add.reshape(-1), self._allow_indefinite, self._phase, status.reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), world_mask.reshape(-1), mass_blocks_low.reshape(-1), tendon_armature_blocks_low.reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(tg_comp,))
         return (output[:, :, :self.nv], status[:, :self.ncomponent])
+
+    def solve_single_rhs_device(self, mass_blocks, rhs, *, dof_ids=None, counts=None, tendon_armature_blocks=None, diagonal_add=None, allow_indefinite=False, rhs_low=None, world_mask=None, mass_blocks_low=None, tendon_armature_blocks_low=None, fast_math=False):
+        """Factor and solve a single ``[batch, nv]`` RHS without ``nr + 1`` row staging."""
+        if fast_math and dof_ids is None and counts is None and world_mask is None and rhs_low is None and mass_blocks_low is None and tendon_armature_blocks_low is None:
+            workspace = self._workspace
+            output = workspace['single_output']
+            status = workspace['status']
+            if self.nv == 0 or self.ncomponent == 0:
+                return (output[:, :self.nv], status[:, :self.ncomponent])
+            flags = int(bool(allow_indefinite))
+            if tendon_armature_blocks is not None:
+                flags |= 2
+                arm_in = tendon_armature_blocks
+            else:
+                arm_in = workspace['zero_blocks']
+            if diagonal_add is not None:
+                flags |= 4
+                diag_in = diagonal_add
+            else:
+                diag_in = workspace['diagonal_add']
+            self._library.solve_components_fast_f32(
+                mass_blocks.reshape(-1),
+                arm_in.reshape(-1),
+                rhs.reshape(-1),
+                self._component_layout,
+                workspace['factor'],
+                output.reshape(-1),
+                status.reshape(-1),
+                self._single_dims,
+                diag_in.reshape(-1),
+                flags,
+                threads=(self.batch_size * self.ncomponent * 32,),
+                group_size=(32,),
+            )
+            return (output[:, :self.nv], status[:, :self.ncomponent])
+        torch = self._torch
+        if not isinstance(mass_blocks, torch.Tensor) or tuple(mass_blocks.shape) != (self.batch_size, self.nnz) or mass_blocks.dtype != torch.float32 or (mass_blocks.device.type != 'mps') or (not mass_blocks.is_contiguous()):
+            raise ValueError('mass_blocks must be contiguous float32 MPS [batch,nnz]')
+        if not isinstance(rhs, torch.Tensor) or rhs.ndim != 2 or tuple(rhs.shape) != (self.batch_size, self.nv) or (rhs.dtype != torch.float32) or (rhs.device.type != 'mps') or (not rhs.is_contiguous()):
+            raise ValueError('rhs must be contiguous float32 MPS [batch,nv]')
+        if dof_ids is None:
+            dof_ids, counts = (self._all_dof_ids, self._all_counts)
+        if not isinstance(dof_ids, torch.Tensor) or tuple(dof_ids.shape) != (self.batch_size, max(self.nv, 1)) or dof_ids.dtype != torch.int32 or (dof_ids.device.type != 'mps') or (not dof_ids.is_contiguous()):
+            raise ValueError('dof_ids must be contiguous MPS int32 [batch,max(nv,1)]')
+        if not isinstance(counts, torch.Tensor) or tuple(counts.shape) != (self.batch_size, 3) or counts.dtype != torch.int32 or (counts.device.type != 'mps') or (not counts.is_contiguous()):
+            raise ValueError('counts must be contiguous MPS int32 [batch,3]')
+        if tendon_armature_blocks is None:
+            tendon_armature_blocks = self._workspace['zero_blocks'][:self.batch_size * self.nnz].reshape(self.batch_size, self.nnz)
+        elif not isinstance(tendon_armature_blocks, torch.Tensor) or tuple(tendon_armature_blocks.shape) != (self.batch_size, self.nnz) or tendon_armature_blocks.dtype != torch.float32 or (tendon_armature_blocks.device.type != 'mps') or (not tendon_armature_blocks.is_contiguous()):
+            raise ValueError('tendon_armature_blocks must be contiguous float32 MPS [batch,nnz]')
+        mass_blocks_low, tendon_armature_blocks_low = self._validate_mass_lows(mass_blocks_low, tendon_armature_blocks_low)
+        diagonal_add = self._validate_diagonal_add(diagonal_add)
+        if rhs_low is None:
+            rhs_low = self._workspace['zero_rhs_low']
+        elif not isinstance(rhs_low, torch.Tensor) or tuple(rhs_low.shape) != (self.batch_size, self.nv) or rhs_low.dtype != torch.float32 or (rhs_low.device.type != 'mps') or (not rhs_low.is_contiguous()):
+            raise ValueError('rhs_low must be contiguous float32 MPS [batch,nv]')
+        if not isinstance(allow_indefinite, (bool, np.bool_)):
+            raise ValueError('allow_indefinite must be a boolean')
+        if world_mask is None:
+            world_mask = self._workspace['all_world_mask']
+        elif not isinstance(world_mask, torch.Tensor) or tuple(world_mask.shape) != (self.batch_size,) or world_mask.dtype != torch.int32 or (world_mask.device.type != 'mps') or (not world_mask.is_contiguous()):
+            raise ValueError('world_mask must be contiguous MPS int32 [batch]')
+        self._factorized = False
+        self._allow_indefinite.fill_(int(allow_indefinite))
+        self._phase.fill_(2)
+        output, output_low = (self._workspace['single_output'], self._workspace['single_output_low'])
+        status, workspace = (self._workspace['status'], self._workspace)
+        tg_b = min(64, max(self.batch_size, 1))
+        tg_comp = min(64, max(self.batch_size * self.ncomponent, 1))
+        if self.nv:
+            self._library.build_dof_awake_mask(dof_ids.reshape(-1), counts.reshape(-1), workspace['dof_mask'].reshape(-1), self._single_dims, world_mask, threads=(self.batch_size,), group_size=(tg_b,))
+        if self.ncomponent:
+            self._library.factor_apply_components(mass_blocks.reshape(-1), tendon_armature_blocks.reshape(-1), rhs.reshape(-1), workspace['dof_mask'].reshape(-1), self._component_layout, workspace['factor'], output.reshape(-1), status.reshape(-1), self._single_dims, diagonal_add.reshape(-1), self._allow_indefinite, self._phase, status.reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), world_mask.reshape(-1), mass_blocks_low.reshape(-1), tendon_armature_blocks_low.reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(tg_comp,))
+        return (output[:, :self.nv], status[:, :self.ncomponent])
+
+    def publish_single_solution_rows(self, target, target_low, *, world_mask):
+        """Commit the single-RHS paired solution without touching unselected worlds."""
+        self._row_index.fill_(-1)
+        tg_b = min(64, max(self.batch_size, 1))
+        self._library.publish_component_solution(self._workspace['single_output'].reshape(-1), self._workspace['single_output_low'].reshape(-1), target.reshape(-1), target_low.reshape(-1), world_mask, self._row_dims, self._row_index, threads=(self.batch_size,), group_size=(tg_b,))
 
     @property
     def factor_active_dof_mask(self):
@@ -544,14 +627,16 @@ class MetalComponentMassSolver:
         workspace = self._workspace
         workspace['output'].zero_()
         workspace['output_low'].zero_()
+        tg_b = min(64, max(self.batch_size, 1))
+        tg_comp = min(64, max(self.batch_size * self.ncomponent, 1))
         if self.nv:
-            self._library.build_dof_awake_mask(dof_ids.reshape(-1), counts.reshape(-1), workspace['dof_mask'].reshape(-1), self._dims, workspace['all_world_mask'], threads=(self.batch_size,), group_size=(1,))
+            self._library.build_dof_awake_mask(dof_ids.reshape(-1), counts.reshape(-1), workspace['dof_mask'].reshape(-1), self._dims, workspace['all_world_mask'], threads=(self.batch_size,), group_size=(tg_b,))
         workspace['factor_dof_mask'].copy_(workspace['dof_mask'])
         workspace['retained_diagonal_add'][:, :self.nv].copy_(diagonal_add[:, :self.nv])
         if self.nnz:
             self._library.retain_component_matrix(mass_blocks.reshape(-1), tendon_armature_blocks.reshape(-1), mass_blocks_low.reshape(-1), tendon_armature_blocks_low.reshape(-1), workspace['retained_matrix'].reshape(-1), workspace['retained_matrix_low'].reshape(-1), self._dims, threads=(self.batch_size * self.nnz,), group_size=(64,))
         if self.ncomponent:
-            self._library.factor_apply_components(workspace['retained_matrix'].reshape(-1), workspace['zero_blocks'].reshape(-1), workspace['output'].reshape(-1), workspace['factor_dof_mask'].reshape(-1), self._component_layout, workspace['factor'], workspace['output'].reshape(-1), workspace['factor_status'].reshape(-1), self._dims, diagonal_add.reshape(-1), self._allow_indefinite, self._phase, workspace['factor_status'].reshape(-1), workspace['output_low'].reshape(-1), workspace['zero_rhs_low'].reshape(-1), workspace['all_world_mask'], workspace['retained_matrix_low'].reshape(-1), workspace['zero_blocks'].reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(1,))
+            self._library.factor_apply_components(workspace['retained_matrix'].reshape(-1), workspace['zero_blocks'].reshape(-1), workspace['output'].reshape(-1), workspace['factor_dof_mask'].reshape(-1), self._component_layout, workspace['factor'], workspace['output'].reshape(-1), workspace['factor_status'].reshape(-1), self._dims, diagonal_add.reshape(-1), self._allow_indefinite, self._phase, workspace['factor_status'].reshape(-1), workspace['output_low'].reshape(-1), workspace['zero_rhs_low'].reshape(-1), workspace['all_world_mask'], workspace['retained_matrix_low'].reshape(-1), workspace['zero_blocks'].reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(tg_comp,))
         self._factorized = True
         return workspace['factor_status'][:, :self.ncomponent]
 
@@ -568,8 +653,9 @@ class MetalComponentMassSolver:
         output, output_low, status, workspace = (self._workspace['output'], self._workspace['output_low'], self._workspace['status'], self._workspace)
         output.zero_()
         output_low.zero_()
+        tg_comp = min(64, max(self.batch_size * self.ncomponent, 1))
         if self.ncomponent:
-            self._library.factor_apply_components(workspace['retained_matrix'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), rhs.reshape(-1), workspace['factor_dof_mask'].reshape(-1), self._component_layout, workspace['factor'], output.reshape(-1), status.reshape(-1), self._dims, self._workspace['retained_diagonal_add'].reshape(-1), self._allow_indefinite, self._phase, workspace['factor_status'].reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), workspace['all_world_mask'], self._workspace['retained_matrix_low'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(1,))
+            self._library.factor_apply_components(workspace['retained_matrix'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), rhs.reshape(-1), workspace['factor_dof_mask'].reshape(-1), self._component_layout, workspace['factor'], output.reshape(-1), status.reshape(-1), self._dims, self._workspace['retained_diagonal_add'].reshape(-1), self._allow_indefinite, self._phase, workspace['factor_status'].reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), workspace['all_world_mask'], self._workspace['retained_matrix_low'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(tg_comp,))
         return (output[:, :, :self.nv], status[:, :self.ncomponent])
 
     def solve_factored_vector_device(self, rhs, *, rhs_low=None):
@@ -594,8 +680,9 @@ class MetalComponentMassSolver:
         output.zero_()
         output_low.zero_()
         status = self._workspace['status']
+        tg_comp = min(64, max(self.batch_size * self.ncomponent, 1))
         if self.ncomponent:
-            self._library.factor_apply_components(self._workspace['retained_matrix'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), rhs.reshape(-1), self._workspace['factor_dof_mask'].reshape(-1), self._component_layout, self._workspace['factor'], output.reshape(-1), status.reshape(-1), self._single_dims, self._workspace['retained_diagonal_add'].reshape(-1), self._allow_indefinite, self._phase, self._workspace['factor_status'].reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), self._workspace['all_world_mask'], self._workspace['retained_matrix_low'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(1,))
+            self._library.factor_apply_components(self._workspace['retained_matrix'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), rhs.reshape(-1), self._workspace['factor_dof_mask'].reshape(-1), self._component_layout, self._workspace['factor'], output.reshape(-1), status.reshape(-1), self._single_dims, self._workspace['retained_diagonal_add'].reshape(-1), self._allow_indefinite, self._phase, self._workspace['factor_status'].reshape(-1), output_low.reshape(-1), rhs_low.reshape(-1), self._workspace['all_world_mask'], self._workspace['retained_matrix_low'].reshape(-1), self._workspace['zero_blocks'].reshape(-1), threads=(self.batch_size * self.ncomponent,), group_size=(tg_comp,))
         return (output[:, :self.nv], status[:, :self.ncomponent])
 
     def merge_world_status(self, component_status, world_status, *, world_mask=None, replace=False):
@@ -616,7 +703,7 @@ class MetalComponentMassSolver:
             raise ValueError('world_mask must be contiguous MPS int32 [batch]')
         if self.ncomponent or replace:
             kernel = self._library.reduce_component_world_status if replace else self._library.merge_component_world_status
-            kernel(component_status.reshape(-1), world_status, self._merge_dims, world_mask, threads=(self.batch_size,), group_size=(1,))
+            kernel(component_status.reshape(-1), world_status, self._merge_dims, world_mask, threads=(self.batch_size,), group_size=(min(64, max(self.batch_size, 1)),))
         return world_status
 
     def stage_rhs_rows(self, source, target, *, rhs_index, world_mask):

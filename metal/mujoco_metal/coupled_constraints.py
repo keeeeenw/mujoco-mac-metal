@@ -204,7 +204,20 @@ def _expand_flex_equality_reference_coefficients(k0, b0, impedance):
         return value.expand_as(impedance)
     return (broadcast(k0), broadcast(b0))
 _PLUGIN_SDF_SHADER = Path(__file__).parent / 'shaders' / 'plugin_sdf.metal'
+_FAST_NEWTON_SHADER = Path(__file__).parent / 'shaders' / 'fast_newton.metal'
 _SDF_STAGE_STATE_WORDS = 159
+
+def _fast_newton_shader_source():
+    """Build the hardware float32 narrowphase + compacted Newton solver shader unit."""
+    return (
+        _COLLISION_SHADER.read_text()
+        + '\n'
+        + _CONVEX_SHADER.read_text()
+        + '\n#define MUJOCO_METAL_EQUALITY_HELPERS_ONLY\n'
+        + _EQUALITY_SHADER.read_text()
+        + '\n#undef MUJOCO_METAL_EQUALITY_HELPERS_ONLY\n'
+        + _FAST_NEWTON_SHADER.read_text()
+    )
 
 def _coupled_shader_source(*, expected_root=None, libccd=False):
     """Build the exact production unit, also used by native solver witnesses.
@@ -290,16 +303,20 @@ def _with_collision_allocation(estimate, model, descriptor, *, geometry_upload_b
     if any((name in current for name, _ in constant_parts)):
         raise ValueError('coupled constant allocation is already in the capacity envelope')
     constant_bytes = sum((size for _, size in constant_parts))
+    is_fast_envelope = 'fast_scratch' in current
     pair_types = [(int(model.geom_type[int(a)]), int(model.geom_type[int(b)])) for a, b in zip(descriptor.geom1, descriptor.geom2)]
     analytic_sdf = any((8 in pair and min(pair) >= 2 and (7 not in pair) for pair in pair_types))
     if geometry_upload_bytes is None:
-        from mujoco_metal.common_ccd_bridge import uses_pinned_mjc_convex, estimate_production_upload_bytes
-        common = any((uses_pinned_mjc_convex(a, b) or (min(a, b) == 0 and max(a, b) in (4, 7, 8)) or (1 in (a, b) and (b if a == 1 else a) in (2, 3, 4, 5, 6, 7)) for a, b in pair_types))
-        geometry_upload_bytes = estimate_production_upload_bytes(model, descriptor.mesh_hull, descriptor.mesh_hull_info, batch, descriptor.npairs) if common else int(descriptor.mesh_hull.nbytes + descriptor.mesh_hull_info.nbytes)
+        if is_fast_envelope:
+            geometry_upload_bytes = int(descriptor.mesh_hull.nbytes + descriptor.mesh_hull_info.nbytes)
+        else:
+            from mujoco_metal.common_ccd_bridge import uses_pinned_mjc_convex, estimate_production_upload_bytes
+            common = any((uses_pinned_mjc_convex(a, b) or (min(a, b) == 0 and max(a, b) in (4, 7, 8)) or (1 in (a, b) and (b if a == 1 else a) in (2, 3, 4, 5, 6, 7)) for a, b in pair_types))
+            geometry_upload_bytes = estimate_production_upload_bytes(model, descriptor.mesh_hull, descriptor.mesh_hull_info, batch, descriptor.npairs) if common else int(descriptor.mesh_hull.nbytes + descriptor.mesh_hull_info.nbytes)
     geometry_upload_bytes = int(geometry_upload_bytes)
     if geometry_upload_bytes < 0:
         raise ValueError('collision allocation bytes must be nonnegative')
-    contact_cache_bytes = _pair_contact_cache_bytes(batch, descriptor.ncontacts_max, descriptor.npairs, _SDF_SEED_TILE if analytic_sdf else 0)
+    contact_cache_bytes = 0 if is_fast_envelope else _pair_contact_cache_bytes(batch, descriptor.ncontacts_max, descriptor.npairs, _SDF_SEED_TILE if analytic_sdf else 0)
     return replace(estimate, memory_bytes=estimate.memory_bytes + reconciled_delta + geometry_upload_bytes + contact_cache_bytes + constant_bytes, memory_breakdown=tuple(reconciled_breakdown) + (('collision_geometry_upload', geometry_upload_bytes), ('persistent_pair_contact_cache', contact_cache_bytes)) + constant_parts)
 
 @contextmanager
@@ -1818,7 +1835,7 @@ def _validate_component_layout_for_model(plan, model):
 class MetalCoupledConstraints:
     """Batched native MPS execution for coupled joint and primitive contact constraints."""
 
-    def __init__(self, model, batch_size=1, limits=None, *, mass_storage='dense', component_layout=None, _original013_created=None, _original013_owner=None):
+    def __init__(self, model, batch_size=1, limits=None, *, mass_storage='dense', component_layout=None, _original013_created=None, _original013_owner=None, fast_math=False):
 
         def _original013_create(field, tensor, *, temporary=False, label=None):
             if _original013_created is not None:
@@ -1851,14 +1868,25 @@ class MetalCoupledConstraints:
         if self.batch_size <= 0:
             raise ValueError('batch_size must be positive')
         d = self.descriptor
+        self._fast_math = bool(fast_math)
+        has_any_sdf_geom = any((8 in pair for pair in pair_types))
+        has_flex_eq = bool(d.neq and np.any(np.isin(np.asarray(d.eq_type, dtype=np.int32), (4, 5, 6))))
+        self._fast_newton_eligible = bool(
+            self._fast_math
+            and d.solver_type in (int(mujoco.mjtSolver.mjSOL_CG), int(mujoco.mjtSolver.mjSOL_NEWTON))
+            and d.noslip_iterations == 0
+            and d.n_flex_contact_rows == 0
+            and (not has_any_sdf_geom)
+            and (not has_flex_eq)
+        )
         self._component_mass_storage = mass_storage
         self._common_ccd_layout = None
         self._common_ccd_mesh_hull = d.mesh_hull
         self._common_ccd_mesh_hull_info = d.mesh_hull_info
-        self._common_ccd_hfield_mesh_requested = any((_HFIELD in (int(d.geom_type[int(a)]), int(d.geom_type[int(b)])) and (int(d.geom_type[int(b)]) if int(d.geom_type[int(a)]) == _HFIELD else int(d.geom_type[int(a)])) in (_SPHERE, _CAPSULE, _ELLIPSOID, _CYLINDER, _BOX, _MESH) for a, b in zip(d.geom1, d.geom2)))
+        self._common_ccd_hfield_mesh_requested = False if self._fast_newton_eligible else any((_HFIELD in (int(d.geom_type[int(a)]), int(d.geom_type[int(b)])) and (int(d.geom_type[int(b)]) if int(d.geom_type[int(a)]) == _HFIELD else int(d.geom_type[int(a)])) in (_SPHERE, _CAPSULE, _ELLIPSOID, _CYLINDER, _BOX, _MESH) for a, b in zip(d.geom1, d.geom2)))
         from mujoco_metal.common_ccd_bridge import uses_pinned_mjc_convex
-        self._common_ccd_rigid_requested = any((uses_pinned_mjc_convex(int(d.geom_type[int(a)]), int(d.geom_type[int(b)])) for a, b in zip(d.geom1, d.geom2)))
-        self._common_ccd_requested = self._common_ccd_hfield_mesh_requested or self._common_ccd_rigid_requested or self._has_plane_convex_pairs
+        self._common_ccd_rigid_requested = False if self._fast_newton_eligible else any((uses_pinned_mjc_convex(int(d.geom_type[int(a)]), int(d.geom_type[int(b)])) for a, b in zip(d.geom1, d.geom2)))
+        self._common_ccd_requested = False if self._fast_newton_eligible else (self._common_ccd_hfield_mesh_requested or self._common_ccd_rigid_requested or self._has_plane_convex_pairs)
         if self._common_ccd_requested:
             from mujoco_metal.common_ccd_bridge import append_production_workspace, estimate_production_upload_bytes
             from mujoco_metal.capacity import check_capacity, estimate_capacity
@@ -1875,7 +1903,7 @@ class MetalCoupledConstraints:
             self._common_ccd_layout = common_layout
         from mujoco_metal.capacity import check_capacity as _check_capacity
         from mujoco_metal.capacity import estimate_capacity as _estimate_capacity
-        _check_capacity(_with_collision_allocation(_estimate_capacity(model, self.batch_size, d.npairs, d.ncontacts_max, d.nr, neq=d.neq, nr_joint=d.nr_joint, mass_storage=self._component_mass_storage, jacobian_kind=str(getattr(d, 'jacobian_kind', 'dense')), jacobian_nnz=int(d.jacobian_pattern.nnz) if getattr(d, 'jacobian_pattern', None) is not None else None), model, d, geometry_upload_bytes=int(self._common_ccd_mesh_hull.nbytes + self._common_ccd_mesh_hull_info.nbytes)), limits=self.limits)
+        _check_capacity(_with_collision_allocation(_estimate_capacity(model, self.batch_size, d.npairs, d.ncontacts_max, d.nr, neq=d.neq, nr_joint=d.nr_joint, mass_storage=self._component_mass_storage, jacobian_kind=str(getattr(d, 'jacobian_kind', 'dense')), jacobian_nnz=int(d.jacobian_pattern.nnz) if getattr(d, 'jacobian_pattern', None) is not None else None, fast_math=self._fast_newton_eligible), model, d, geometry_upload_bytes=int(self._common_ccd_mesh_hull.nbytes + self._common_ccd_mesh_hull_info.nbytes)), limits=self.limits)
         import torch
         if not torch.backends.mps.is_available() or not hasattr(torch.mps, 'compile_shader'):
             raise RuntimeError('native coupled constraints require PyTorch MPS compile_shader')
@@ -1887,50 +1915,65 @@ class MetalCoupledConstraints:
         sdf_geom_ids = np.flatnonzero(np.asarray(model.geom_type) == int(mujoco.mjtGeom.mjGEOM_SDF))
         self._sdf_max_iterations = max((int(self.descriptor.mesh_hull_info[9 * int(g) + 2]) for g in sdf_geom_ids), default=0)
         from mujoco_metal.source_identity import compile_metal_shader
-        shader_source = _coupled_shader_source(libccd=True) if int(d.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD) else _coupled_shader_source()
-        self._library = compile_metal_shader(shader_source, torch)
-        self._equality_library = compile_metal_shader(_EQUALITY_SHADER.read_text(), torch)
-        self._contact_kernel = self._library.contact_normal
-        self._contact_jacobian_low_kernel = self._library.contact_jacobian_low
+        self._fast_library = compile_metal_shader(_fast_newton_shader_source(), torch) if self._fast_newton_eligible else None
+        self._fast_produce_kernel = self._fast_library.contact_produce_fast_f32 if self._fast_library is not None else None
+        self._fast_normal_kernel = self._fast_library.contact_normal_fast_f32 if self._fast_library is not None else None
+        if self._fast_library is not None:
+            self._fast_solve_kernel = (
+                self._fast_library.solve_coupled_constraints_fast_sram36_f32
+                if int(d.nv) <= 36
+                else self._fast_library.solve_coupled_constraints_fast_f32
+            )
+        else:
+            self._fast_solve_kernel = None
+        need_legacy_coupled_shader = (not self._fast_newton_eligible) or bool(d.ntendon > 0) or bool(d.neq and np.any(np.isin(np.asarray(d.eq_type, dtype=np.int32), (0, 1))))
+        if need_legacy_coupled_shader:
+            shader_source = _coupled_shader_source(libccd=True) if int(d.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD) else _coupled_shader_source()
+            self._library = compile_metal_shader(shader_source, torch)
+        else:
+            self._library = None
+        self._equality_library = compile_metal_shader(_EQUALITY_SHADER.read_text(), torch) if ((not self._fast_newton_eligible) or d.neq > 0) else None
+        self._contact_kernel = self._library.contact_normal if self._library is not None else None
+        self._contact_jacobian_low_kernel = self._library.contact_jacobian_low if self._library is not None else None
         self._cwt_armed = False
         self._cwt_binding = None
         self._cwt_instance_index = _CWT_PROTOCOL['instances_constructed']
         _CWT_PROTOCOL['instances_constructed'] += 1
-        self._mask_failed_candidate_worlds_kernel = self._library.mask_failed_candidate_worlds
-        self._common_ccd_hfield_mesh_kernel = self._library.common_ccd_hfield_mesh_candidates if self._common_ccd_hfield_mesh_requested else None
-        self._common_ccd_rigid_kernel = self._library.common_ccd_rigid_convex_candidates if self._common_ccd_rigid_requested else None
-        self._contact_plane_convex_producer = self._library.contact_produce_plane_convex if self._has_plane_convex_pairs else None
-        self._clear_contact_pair_counts = self._library.clear_contact_pair_counts
-        self._contact_generic_producer = self._library.contact_produce_generic if self._has_generic_contact_pairs else None
+        self._mask_failed_candidate_worlds_kernel = self._library.mask_failed_candidate_worlds if self._library is not None else None
+        self._common_ccd_hfield_mesh_kernel = self._library.common_ccd_hfield_mesh_candidates if (self._library is not None and self._common_ccd_hfield_mesh_requested) else None
+        self._common_ccd_rigid_kernel = self._library.common_ccd_rigid_convex_candidates if (self._library is not None and self._common_ccd_rigid_requested) else None
+        self._contact_plane_convex_producer = self._library.contact_produce_plane_convex if (self._library is not None and self._has_plane_convex_pairs) else None
+        self._clear_contact_pair_counts = self._library.clear_contact_pair_counts if self._library is not None else None
+        self._contact_generic_producer = self._library.contact_produce_generic if (self._library is not None and self._has_generic_contact_pairs) else None
         self._has_capsule_box_pairs = any(({int(d.geom_type[a]), int(d.geom_type[b])} == {_CAPSULE, _BOX} for a, b in zip(d.geom1, d.geom2)))
         self._has_source_analytic_pairs = self._has_capsule_box_pairs or any(({int(d.geom_type[a]), int(d.geom_type[b])} == {_PLANE, _BOX} for a, b in zip(d.geom1, d.geom2)))
-        self._contact_capsule_box_producer = self._library.contact_produce_capsule_box_source if self._has_source_analytic_pairs else None
-        self._contact_sdf_seed_init = self._library.contact_sdf_seed_init if self._has_analytic_sdf_pairs else None
-        self._contact_sdf_phase_reset = self._library.contact_sdf_phase_reset if self._has_analytic_sdf_pairs else None
-        self._contact_sdf_descent_prepare = self._library.contact_sdf_descent_prepare if self._has_analytic_sdf_pairs else None
-        self._contact_sdf_line_search = self._library.contact_sdf_line_search if self._has_analytic_sdf_pairs else None
-        self._contact_sdf_publish_normal = self._library.contact_sdf_publish_normal if self._has_analytic_sdf_pairs else None
-        self._contact_sdf_publish_contact = self._library.contact_sdf_publish_contact if self._has_analytic_sdf_pairs else None
-        self._contact_sdf_finalize_producer = self._library.contact_finalize_sdf if self._has_analytic_sdf_pairs else None
-        self._contact_mesh_sdf_producer = self._library.contact_produce_mesh_sdf if self._has_mesh_sdf_pairs else None
+        self._contact_capsule_box_producer = self._library.contact_produce_capsule_box_source if (self._library is not None and self._has_source_analytic_pairs) else None
+        self._contact_sdf_seed_init = self._library.contact_sdf_seed_init if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_sdf_phase_reset = self._library.contact_sdf_phase_reset if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_sdf_descent_prepare = self._library.contact_sdf_descent_prepare if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_sdf_line_search = self._library.contact_sdf_line_search if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_sdf_publish_normal = self._library.contact_sdf_publish_normal if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_sdf_publish_contact = self._library.contact_sdf_publish_contact if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_sdf_finalize_producer = self._library.contact_finalize_sdf if (self._library is not None and self._has_analytic_sdf_pairs) else None
+        self._contact_mesh_sdf_producer = self._library.contact_produce_mesh_sdf if (self._library is not None and self._has_mesh_sdf_pairs) else None
         try:
-            self._equality_kernel = self._equality_library.equality_assembly
+            self._equality_kernel = self._equality_library.equality_assembly if self._equality_library is not None else None
         except AttributeError:
             self._equality_kernel = None
         try:
-            self._tendon_kernel = self._library.tendon_constraint_rows
+            self._tendon_kernel = self._library.tendon_constraint_rows if self._library is not None else None
         except AttributeError:
             self._tendon_kernel = None
-        self._solve_kernel = self._library.solve_coupled_constraints
-        self._merge_flex_narrowphase_status_kernel = self._library.merge_flex_narrowphase_status
-        self._merge_sdf_narrowphase_status_kernel = self._library.merge_sdf_narrowphase_status
-        self._pack_component_mass_rhs = self._library.pack_component_mass_rhs
-        self._refresh_position_reference_kernel = self._library.refresh_cached_constraint_aref
-        self._refresh_aref_low_kernel = self._library.refresh_cached_constraint_aref_low
-        self._capture_position_context_kernel = self._library.capture_cached_position_context
-        self._refresh_equality_jdot_kernel = self._library.refresh_cached_equality_jdot
+        self._solve_kernel = self._library.solve_coupled_constraints if self._library is not None else None
+        self._merge_flex_narrowphase_status_kernel = self._library.merge_flex_narrowphase_status if self._library is not None else None
+        self._merge_sdf_narrowphase_status_kernel = self._library.merge_sdf_narrowphase_status if self._library is not None else None
+        self._pack_component_mass_rhs = self._library.pack_component_mass_rhs if self._library is not None else None
+        self._refresh_position_reference_kernel = self._library.refresh_cached_constraint_aref if self._library is not None else None
+        self._refresh_aref_low_kernel = self._library.refresh_cached_constraint_aref_low if self._library is not None else None
+        self._capture_position_context_kernel = self._library.capture_cached_position_context if self._library is not None else None
+        self._refresh_equality_jdot_kernel = self._library.refresh_cached_equality_jdot if self._library is not None else None
         try:
-            self._solve_block_kernel = self._library.solve_coupled_constraints_block
+            self._solve_block_kernel = self._library.solve_coupled_constraints_block if self._library is not None else None
         except AttributeError:
             self._solve_block_kernel = self._solve_kernel
         self._broadphase_lib = compile_metal_shader(_BROADPHASE_SHADER.read_text(), torch)
@@ -2049,6 +2092,33 @@ class MetalCoupledConstraints:
             self._jacobian_pattern = pattern
             self._jacobian_layout = PackedJacobianLayout.create(d.nr, d.nv, pattern=pattern, mode=PACKED_J_CSR if kind == 'sparse' else None, paired=True)
         nv, nr, ntree = (d.nv, d.nr, self._solver_island_ntree)
+        if getattr(self, '_fast_newton_eligible', False):
+            fast_debug_stride = max(7 * nr + 12 * max(nv, 1), 1)
+            self._base_debug_stride = fast_debug_stride
+            self._qacc_warmstart_offset = 0
+            self._equality_jacobian_offset = 7 * nr
+            self._block_workspace_offset = 0
+            self._primal_workspace_offset = 0
+            self._z_workspace_offset = 0
+            self._high_low_workspace_offset = 0
+            self._high_low_workspace_length = 0
+            self._aref_low_debug_offset = 0
+            self._regularizer_low_debug_offset = 0
+            self._solver_island_core_scratch = 0
+            flags7 = (1 if d.refsafe else 0) | 1024
+            prefix = [d.nq, nv, d.njnt, d.neq, d.ncontacts_max, self.batch_size, d.disableflags, flags7, d.iterations, nr, d.cone_type, d.nbody, d.njnt, d.nsite, d.n_eq_rows, d.ntendon, d.ten_base, d.ten_friction_rows + d.ten_limit_rows, d.noslip_iterations, d.solver_type, d.line_search_iterations, fast_debug_stride]
+            island_disable_bit = int(mujoco.mjtDisableBit.mjDSBL_ISLAND)
+            packed = pack_solver_dimension_metadata(prefix, self._solver_island_dof_tree, self._solver_island_row_metadata, ntree, 0, island_disable_bit, nbody=self._solver_island_nbody)
+            metadata_header = int(packed[24]) + nr * 10
+            self._solver_dimension_header = metadata_header
+            self._solver_island_awake_offset = int(packed[27])
+            packed = np.concatenate((packed, np.asarray((self._component_operator_ncomponent, self._component_operator_nnz, 0, 0, fast_debug_stride, 0, 7 * nr, 0, 0, 0, 0, 0, int(d.flex_contact_base - d.nr_joint), int(d.n_flex_contact_rows), int(d.line_search_iterations), 0, 0, int(self._jacobian_layout.stride_words), int(self._jacobian_layout.mode), int(self._jacobian_layout.nnz)), dtype=np.int32)))
+            world_mask_offset = int(packed.size) + 2
+            self._world_mask_offset = world_mask_offset
+            packed = np.concatenate((packed, np.asarray((world_mask_offset, 0), dtype=np.int32)))
+            packed = np.concatenate((packed, np.ones(self.batch_size, dtype=np.int32)))
+            packed[metadata_header + 20] = world_mask_offset
+            return self._torch.as_tensor(packed.copy(), dtype=self._torch.int32, device=self._device)
         layout_words = int(self._component_operator_layout_device.numel()) if self._component_operator_layout_device is not None else 0
         debug_layout = solver_debug_layout(nv, nr, d.solver_type, ntree, self._solver_island_nbody, self._component_operator_nnz, layout_words, self._component_mass_storage)
         self._base_debug_stride = debug_layout['base_stride']
@@ -2676,7 +2746,7 @@ class MetalCoupledConstraints:
             raise ValueError('common CCD workspace batch is fixed at construction')
         from mujoco_metal.capacity import check_capacity as _check_capacity
         from mujoco_metal.capacity import estimate_capacity as _estimate_capacity
-        workspace_estimate = _estimate_capacity(self._mjmodel_ref, b, d.npairs, d.ncontacts_max, d.nr, neq=d.neq, nr_joint=d.nr_joint, mass_storage=self._component_mass_storage, jacobian_kind=str(getattr(d, 'jacobian_kind', 'dense')), jacobian_nnz=int(d.jacobian_pattern.nnz) if getattr(d, 'jacobian_pattern', None) is not None else None)
+        workspace_estimate = _estimate_capacity(self._mjmodel_ref, b, d.npairs, d.ncontacts_max, d.nr, neq=d.neq, nr_joint=d.nr_joint, mass_storage=self._component_mass_storage, jacobian_kind=str(getattr(d, 'jacobian_kind', 'dense')), jacobian_nnz=int(d.jacobian_pattern.nnz) if getattr(d, 'jacobian_pattern', None) is not None else None, fast_math=getattr(self, '_fast_newton_eligible', False))
         sdf_seed_tile = _SDF_SEED_TILE if self._has_analytic_sdf_pairs else 0
         sdf_work_slots = b * d.npairs * sdf_seed_tile
         if sdf_work_slots * _SDF_STAGE_STATE_WORDS > np.iinfo(np.int32).max:
@@ -2766,6 +2836,90 @@ class MetalCoupledConstraints:
         self._candidate_generation_token = None
         self.batch_size = b
         nv, nc, nr = (d.nv, d.ncontacts_max, d.nr)
+        if getattr(self, '_fast_newton_eligible', False):
+            v_cap = max(nv, 1)
+            r_cap = max(min(int(nr), max(512, int(d.nr_joint) + 384)), 1)
+            e_cap = max(min(int(nr) // 2, 256), 1)
+            t_cap = max(self._solver_island_ntree, 1)
+            nb_cap = max(self._solver_island_nbody, 1)
+            self._fast_r_cap = r_cap
+            self._fast_e_cap = e_cap
+            self._fast_float_stride = 2 * v_cap * v_cap + 10 * v_cap + (v_cap + 9) * r_cap + 5 * e_cap
+            self._fast_int_stride = 2 * v_cap + nb_cap + 4 * t_cap + 5 * r_cap + 3 * e_cap
+            self._debug_prefix = 7 * nr
+            self._debug_stride = max(7 * nr + 12 * v_cap, 1)
+            self._primal_scratch_floats = 12 * v_cap
+            self._equality_jacobian_offset = 7 * nr
+
+            def empty(size):
+                return torch.zeros(max(size, 1), dtype=torch.float32, device=self._device)
+            contact_force_size = b * nc * 11
+            contact_force_storage = max(contact_force_size, 1)
+            joint_force_size = b * max(d.nr_joint, 1)
+            force_outputs = empty(contact_force_storage + joint_force_size)
+            from mujoco_metal.constraint_jacobian import PACKED_J_CSR, packed_jacobian_device_storage
+            pattern = getattr(d, 'jacobian_pattern', None)
+            kind = str(getattr(d, 'jacobian_kind', 'dense'))
+            if kind == 'sparse' and pattern is None:
+                raise ValueError('sparse Jacobian profile has no compiled row pattern')
+            jacobian_storage, jacobian_layout = packed_jacobian_device_storage(torch, self._device, b, pattern, nr=nr, nv=nv, mode=PACKED_J_CSR if kind == 'sparse' else None, paired=True)
+            self._jacobian_layout = jacobian_layout
+            self._jacobian_pattern = pattern
+            contact_jacobian_size = b * nc * 6 * nv if jacobian_layout.mode == 0 else 1
+            fast_int_scratch = torch.zeros(max(b * self._fast_int_stride, 1), dtype=torch.int32, device=self._device)
+            if d.neq > 0:
+                init_eq = np.broadcast_to(d.eq_active0.astype(np.int32), (b, d.neq)).copy()
+            else:
+                init_eq = np.zeros((b, 1), dtype=np.int32)
+            self._eq_active_default = torch.as_tensor(init_eq, dtype=torch.int32, device=self._device)
+            self._workspace = {
+                'contact_row_data': empty(b * nc * RECORD_WORDS),
+                'contact_slot_active': empty(b * nc),
+                'contact_frame': empty(b * nc * 12),
+                'contact_pair_count': torch.zeros(max(b * d.npairs, 1), dtype=torch.int32, device=self._device),
+                'contact_pair_records': empty(b * nc * 37),
+                'contact_jacobian': empty(contact_jacobian_size),
+                'pair_mask': torch.zeros(max(b * max(d.npairs, 1), 1), dtype=torch.float32, device=self._device),
+                'workspace_J': jacobian_storage,
+                'workspace_debug': empty(b * self._debug_stride),
+                'position_context_zero': empty(b * nr if (d.neq and np.any(np.isin(np.asarray(d.eq_type, dtype=np.int32), (0, 1)))) else 1),
+                'equality_pose_com': empty(2 * b * d.nbody * 3 if (d.neq and np.any(np.isin(np.asarray(d.eq_type, dtype=np.int32), (0, 1)))) else 1),
+                'equality_motion': empty(b * nv * 12 if (d.neq and np.any(np.isin(np.asarray(d.eq_type, dtype=np.int32), (0, 1)))) else 1),
+                'fast_scratch': empty(b * self._fast_float_stride),
+                'fast_int_scratch': fast_int_scratch,
+                'fast_zero_armature': empty(b * max(self._component_operator_nnz, 1)),
+                'out_force': empty(b * nv),
+                'out_acc': empty(2 * b * nv),
+                'out_status': torch.zeros(b, dtype=torch.int32, device=self._device),
+                'out_diagnostics': empty(b * 10),
+                'force_outputs': force_outputs,
+                'out_contact_force': force_outputs[:contact_force_storage],
+                'out_joint_force': force_outputs[contact_force_storage:contact_force_storage + joint_force_size],
+            }
+            self._position_context_valid = False
+            self._position_context_epoch += 1
+            self._position_current_eq_jdot_inputs_valid = False
+            self._position_context_eq_jdot_inputs_valid = False
+            self._position_current_valid = False
+            self._pair_compaction = None
+            self._slot_compaction = None
+            self._empty_compaction_map = torch.full((1,), -1, dtype=torch.int32, device=self._device)
+            self._constants['c_dims'][3] = b
+            self._constants['solver_dims'][5] = b
+            self._constants['body_dims'][3] = 0
+            self._constants['body_dims'][4] = b
+            self._build_fast_constants()
+            isc_2d = fast_int_scratch.view(b, self._fast_int_stride)
+            self._fast_result_views = {
+                'qacc': self._workspace['out_acc'][:b * nv].reshape(b, nv),
+                'qacc_low': self._workspace['out_acc'][b * nv:2 * b * nv].reshape(b, nv),
+                'qfrc_constraint': self._workspace['out_force'][:b * nv].reshape(b, nv),
+                'status': self._workspace['out_status'],
+                'dof_island': isc_2d[:, :nv],
+                'midpoint_blocked_body': isc_2d[:, v_cap:v_cap + self._solver_island_nbody],
+                'midpoint_blocked_tree': isc_2d[:, v_cap + nb_cap:v_cap + nb_cap + self._solver_island_ntree],
+            }
+            return self._workspace
         from mujoco_metal.capacity import primal_scratch_floats, solver_debug_layout
         self._primal_scratch_floats = primal_scratch_floats(nv, nr, d.solver_type, self._solver_island_ntree, self._solver_island_nbody, self._component_mass_storage)
         self._debug_prefix = nr * nr + 7 * nr
@@ -3189,18 +3343,21 @@ class MetalCoupledConstraints:
         """Zero the low-word plane over a canonical row interval."""
         if not layout.paired:
             return
+        b_int = int(b)
+        stride = int(layout.stride_words)
+        view_2d = w['workspace_J'][:b_int * stride].view(b_int, stride)
         if layout.mode == 0:
-            for world in range(int(b)):
-                base = world * layout.stride_words + layout.lo_values_offset() + int(row_start) * layout.nv
-                w['workspace_J'][base:base + (int(row_stop) - int(row_start)) * layout.nv].zero_()
+            lo_off = layout.lo_values_offset() + int(row_start) * layout.nv
+            width = (int(row_stop) - int(row_start)) * layout.nv
+            if width > 0:
+                view_2d[:, lo_off:lo_off + width].zero_()
             return
         first = int(pattern.row_offsets[int(row_start)])
         last = int(pattern.row_offsets[int(row_stop)])
         if first == last:
             return
-        for world in range(int(b)):
-            base = world * layout.stride_words + layout.lo_values_offset()
-            w['workspace_J'][base + first:base + last].zero_()
+        lo_base = layout.lo_values_offset()
+        view_2d[:, lo_base + first:lo_base + last].zero_()
 
     def _clear_jacobian_rows(self, row_start, row_stop, world_mask=None):
         """Clear a canonical row interval while preserving packed CSR metadata."""
@@ -3231,23 +3388,24 @@ class MetalCoupledConstraints:
                     dims[4:].copy_(world_mask)
                     self._library.clear_selected_jacobian_values(storage, dims, threads=(b * width,), group_size=(128,))
             return
+        stride = int(layout.stride_words)
+        view_2d = w['workspace_J'][:b * stride].view(b, stride)
         if layout.mode == 0:
-            for world in range(b):
-                base = world * layout.stride_words + layout.values_offset
-                begin, end = (base + row_start * nv, base + row_stop * nv)
-                w['workspace_J'][begin:end].zero_()
+            begin = layout.values_offset + row_start * nv
+            end = layout.values_offset + row_stop * nv
+            if end > begin:
+                view_2d[:, begin:end].zero_()
                 if layout.paired:
-                    w['workspace_J'][begin + layout.nnz:end + layout.nnz].zero_()
+                    view_2d[:, begin + layout.nnz:end + layout.nnz].zero_()
             return
         first = int(pattern.row_offsets[row_start])
         last = int(pattern.row_offsets[row_stop])
         if first == last:
             return
-        for world in range(b):
-            value_base = world * layout.stride_words + layout.values_offset
-            w['workspace_J'][value_base + first:value_base + last].zero_()
-            if layout.paired:
-                w['workspace_J'][value_base + layout.nnz + first:value_base + layout.nnz + last].zero_()
+        val_off = layout.values_offset
+        view_2d[:, val_off + first:val_off + last].zero_()
+        if layout.paired:
+            view_2d[:, val_off + layout.nnz + first:val_off + layout.nnz + last].zero_()
 
     def materialize_jacobian(self, storage=None):
         """Explicitly materialize dense canonical J for query/diagnostic APIs."""
@@ -3272,10 +3430,296 @@ class MetalCoupledConstraints:
         if world_mask is not None:
             dims = self._pair_contact_status_dims
             dims[2:].copy_(world_mask)
-            self._library.reset_selected_jacobian_status(records, dims, threads=(int(self.batch_size),), group_size=(1,))
+            self._library.reset_selected_jacobian_status(records, dims, threads=(int(self.batch_size),), group_size=(min(64, max(int(self.batch_size), 1)),))
             return
-        for world in range(int(self.batch_size)):
-            records[world * words + 10] = 0
+        b = int(self.batch_size)
+        records[:b * words].view(b, words)[:, 10] = 0
+
+    def _build_fast_constants(self):
+        """Pack static int32 and float32 model constants into 2 contiguous MPS buffers."""
+        d, torch = (self.descriptor, self._torch)
+        m = self._mjmodel_ref
+        eq_types = np.asarray(d.eq_type, dtype=np.int32) if d.neq else np.zeros(0, dtype=np.int32)
+        has_non_joint_eq = bool(d.neq and np.any(eq_types != 2))
+        has_tendon_rows = bool(d.ntendon and (d.ten_friction_rows + d.ten_limit_rows > 0 or np.any(eq_types == 3)))
+        self._fast_only_joint_eq = (not has_non_joint_eq) and (not has_tendon_rows)
+        self._fast_has_diff_eq = bool(d.neq and np.any(np.isin(eq_types, (0, 1))))
+        self._fast_has_tendon_rows = has_tendon_rows
+        sens_types = np.asarray(m.sensor_type, dtype=np.int32) if m.nsensor else np.zeros(0, dtype=np.int32)
+        self._fast_needs_lam_clear = bool(self._fast_has_diff_eq or np.any(np.isin(sens_types, (22, 25))))
+
+        j_qadr = np.asarray(d.joint_qposadr, dtype=np.int32).reshape(-1) if d.njnt else np.zeros(1, dtype=np.int32)
+        j_dadr = np.asarray(d.joint_dofadr, dtype=np.int32).reshape(-1) if d.njnt else np.zeros(1, dtype=np.int32)
+        j_lim = ((np.asarray(d.joint_limited, dtype=np.int32) | (np.asarray(d.joint_type, dtype=np.int32) << 1)).astype(np.int32).reshape(-1)
+                 if d.njnt else np.zeros(1, dtype=np.int32))
+        eq_obj = np.asarray(d.eq_obj, dtype=np.int32).reshape(-1) if d.neq else np.zeros(2, dtype=np.int32)
+        c_condim = np.asarray(d.contact_condim_packed if d.ncontacts_max else np.zeros(3, dtype=np.int32), dtype=np.int32).reshape(-1)
+        p_offset = np.asarray(d.pair_contact_offset, dtype=np.int32).reshape(-1)
+        if self._component_operator_layout_device is not None:
+            comp_layout = self._component_operator_layout_device.detach().cpu().numpy().astype(np.int32).reshape(-1)
+        else:
+            comp_layout = np.zeros(1, dtype=np.int32)
+
+        int_arrays = (j_qadr, j_dadr, j_lim, eq_obj, c_condim, p_offset, comp_layout)
+        int_offsets = []
+        cursor_i = 28
+        for arr in int_arrays:
+            int_offsets.append(cursor_i)
+            cursor_i += int(arr.size)
+
+        params_f = _solver_parameter_values(d)
+        qpos0_f = np.asarray(d.qpos0, dtype=np.float32).reshape(-1) if d.nq else np.zeros(1, dtype=np.float32)
+        j_lim_p = (np.hstack([d.joint_range, d.joint_margin[:, None]]).astype(np.float32).reshape(-1)
+                   if d.njnt else np.zeros(3, dtype=np.float32))
+        j_sol_p = np.asarray(d.joint_sol_params, dtype=np.float32).reshape(-1)
+        fric_f = np.asarray(d.dof_frictionloss, dtype=np.float32).reshape(-1) if d.nv else np.zeros(1, dtype=np.float32)
+        invw_f = np.asarray(d.dof_invweight0, dtype=np.float32).reshape(-1) if d.nv else np.zeros(1, dtype=np.float32)
+        dof_sol_p = np.asarray(d.dof_sol_params, dtype=np.float32).reshape(-1)
+        eq_data_f = np.asarray(d.eq_data, dtype=np.float32).reshape(-1) if d.neq else np.zeros(11, dtype=np.float32)
+        eq_sol_p = np.asarray(d.eq_sol_params, dtype=np.float32).reshape(-1) if d.neq else np.zeros(14, dtype=np.float32)
+        c_fric_f = np.asarray(d.contact_friction.reshape(-1) if d.ncontacts_max else np.zeros(5, dtype=np.float32), dtype=np.float32)
+
+        float_arrays = (params_f, qpos0_f, j_lim_p, j_sol_p, fric_f, invw_f, dof_sol_p, eq_data_f, eq_sol_p, c_fric_f)
+        float_offsets = []
+        cursor_f = 0
+        for arr in float_arrays:
+            float_offsets.append(cursor_f)
+            cursor_f += int(arr.size)
+
+        sparse_flag = 1 if self._component_mass_storage == 'block_sparse' else 0
+        header_i = np.asarray([
+            self._fast_float_stride,
+            self._fast_int_stride,
+            self._debug_stride,
+            sparse_flag,
+            sparse_flag,
+            1 if self._fast_only_joint_eq else 0,
+            1,
+            int(self._line_search_iterations),
+            int(d.npairs),
+            *int_offsets,
+            *float_offsets,
+            int(self._fast_r_cap),
+            int(self._fast_e_cap),
+        ], dtype=np.int32)
+        assert header_i.size == 28
+        packed_int = np.concatenate((header_i, *int_arrays))
+        packed_float = np.concatenate(float_arrays)
+        self._fast_int_const = torch.as_tensor(packed_int.copy(), dtype=torch.int32, device=self._device)
+        self._fast_float_const = torch.as_tensor(packed_float.copy(), dtype=torch.float32, device=self._device)
+
+    def run_fast_device(
+        self,
+        poses,
+        mass,
+        qacc_smooth,
+        qpos,
+        qvel,
+        *,
+        eq_active=None,
+        cvel=None,
+        cdof=None,
+        cdof_dot=None,
+        tendon_J_spatial=None,
+        tendon_length_spatial=None,
+        qacc_warmstart=None,
+        mass_blocks=None,
+        tendon_armature_blocks=None,
+    ):
+        """Hardware float32 narrowphase + compacted primal Newton/CG constraint solve."""
+        w, d, b = (self._workspace, self.descriptor, self.batch_size)
+        nv, nc, nr = (d.nv, d.ncontacts_max, d.nr)
+        eq_act = self._eq_active_default if eq_active is None else eq_active
+        if d.npairs > 0 and nc > 0:
+            n_bp = b * d.npairs
+            gs_bp = min(128, max(n_bp, 1))
+            gs_np = min(64, max(n_bp, 1))
+            self._broadphase_kernel(
+                poses['geom_pos'].reshape(-1),
+                self._constants['geom_rbound'],
+                self._constants['pair_geoms'],
+                self._constants['pair_margin_gap'],
+                self._constants['geom_type'],
+                w['pair_mask'],
+                self._constants['pair_contact_offsets_dims'],
+                threads=(n_bp,),
+                group_size=(gs_bp,),
+            )
+            self._fast_produce_kernel(
+                poses['geom_pos'],
+                poses['geom_quat'],
+                self._constants['geom_size'],
+                self._constants['geom_type'],
+                self._constants['geom_rbound'],
+                self._constants['pair_geoms'],
+                self._constants['pair_margin_gap'],
+                self._constants['pair_contact_offsets_dims'],
+                w['pair_mask'],
+                self._constants['mesh_hull'],
+                self._constants['mesh_hull_info'],
+                w['contact_pair_count'],
+                w['contact_pair_records'],
+                threads=(n_bp,),
+                group_size=(gs_np,),
+            )
+            self._fast_normal_kernel(
+                self._constants['geom_bodyid'],
+                poses['body_pos'],
+                poses['body_quat'],
+                poses['joint_anchor'],
+                poses['joint_axis'],
+                qvel.reshape(-1),
+                self._constants['body_parentid'],
+                self._constants['body_jntadr'],
+                self._constants['body_jntnum'],
+                self._constants['jnt_type'],
+                self._constants['jnt_dofadr'],
+                self._constants['body_invweight0'],
+                self._constants['pair_geoms'],
+                self._constants['pair_margin_gap'],
+                self._constants['pair_solref'],
+                self._constants['pair_solimp'],
+                self._constants['pair_condim'],
+                self._constants['pair_friction'],
+                self._constants['pair_solreffriction'],
+                self._constants['pair_contact_offsets_dims'],
+                w['contact_row_data'],
+                w['contact_frame'],
+                w['workspace_J'] if self._jacobian_layout.mode == 1 else w['contact_jacobian'],
+                w['pair_mask'],
+                w['contact_pair_count'],
+                w['contact_pair_records'],
+                w['contact_slot_active'],
+                threads=(n_bp,),
+                group_size=(gs_np,),
+            )
+        if not self._fast_only_joint_eq:
+            gs_b = min(64, max(b, 1))
+            if d.neq > 0 and d.n_eq_rows > 0 and self._equality_kernel is not None:
+                site_pos_t = poses.get('site_pos')
+                site_quat_t = poses.get('site_quat')
+                if site_pos_t is None:
+                    site_pos_t = w['out_diagnostics']
+                if site_quat_t is None:
+                    site_quat_t = w['out_diagnostics']
+                self._equality_kernel(
+                    self._constants['eq_obj'],
+                    self._constants['eq_data'],
+                    self._constants['eq_sol_params'],
+                    eq_act.reshape(-1),
+                    self._constants['eq_rowadr'],
+                    self._constants['eq_type'],
+                    self._constants['eq_objtype'],
+                    self._constants['joint_qposadr'],
+                    self._constants['qpos0'],
+                    self._constants['joint_dofadr'],
+                    self._constants['dof_invweight0'],
+                    self._constants['body_invweight0'],
+                    self._constants['site_bodyid'],
+                    self._constants['body_parentid'],
+                    self._constants['body_jntadr'],
+                    self._constants['body_jntnum'],
+                    self._constants['jnt_type'],
+                    self._constants['jnt_dofadr'],
+                    self._constants['solver_dims'],
+                    self._constants['solver_params'],
+                    qpos.reshape(-1),
+                    qvel.reshape(-1),
+                    poses['body_pos'].reshape(-1),
+                    poses['body_quat'].reshape(-1),
+                    poses['joint_anchor'].reshape(-1),
+                    poses['joint_axis'].reshape(-1),
+                    site_pos_t.reshape(-1),
+                    self._constants['eq_rownum'],
+                    w['workspace_J'],
+                    w['workspace_debug'],
+                    site_quat_t.reshape(-1),
+                    threads=(b,),
+                    group_size=(gs_b,),
+                )
+                if self._fast_has_diff_eq and cvel is not None and cdof is not None and cdof_dot is not None:
+                    jdot_aref = w['position_context_zero'][:b * nr].view(b, nr)
+                    self._refresh_equality_jdot(qvel, cvel, cdof, cdof_dot, jdot_aref, assembly_current=False, eq_active=eq_act, poses_override=poses)
+                    w['workspace_debug'].view(b, self._debug_stride)[:, nr:nr + d.n_eq_rows].add_(jdot_aref[:, :d.n_eq_rows])
+            if self._fast_has_tendon_rows and self._tendon_kernel is not None:
+                nt = d.ntendon
+                if tendon_J_spatial is None:
+                    ten_j = getattr(self, '_fast_zero_ten_j', None)
+                    if ten_j is None:
+                        ten_j = self._torch.zeros((b * max(nt, 1) * max(nv, 1),), dtype=self._torch.float32, device=self._device)
+                        self._fast_zero_ten_j = ten_j
+                else:
+                    ten_j = tendon_J_spatial.reshape(-1)
+                if tendon_length_spatial is None:
+                    ten_l = getattr(self, '_fast_zero_ten_l', None)
+                    if ten_l is None:
+                        ten_l = self._torch.zeros((b * max(nt, 1),), dtype=self._torch.float32, device=self._device)
+                        self._fast_zero_ten_l = ten_l
+                else:
+                    ten_l = tendon_length_spatial.reshape(-1)
+                self._tendon_kernel(
+                    qpos.reshape(-1),
+                    qvel.reshape(-1),
+                    ten_j,
+                    ten_l,
+                    self._constants['ten_length_map'],
+                    self._constants['ten_moment_map'],
+                    self._constants['ten_limited'],
+                    self._constants['ten_range'],
+                    self._constants['ten_margin'],
+                    self._constants['ten_length0'],
+                    self._constants['ten_invweight0'],
+                    self._constants['ten_solref_lim'],
+                    self._constants['ten_solimp_lim'],
+                    self._constants['ten_frictionloss'],
+                    self._constants['ten_solref_fri'],
+                    self._constants['ten_solimp_fri'],
+                    self._constants['eq_type'],
+                    self._constants['eq_obj'],
+                    self._constants['eq_data'],
+                    self._constants['eq_sol_params'],
+                    self._constants['eq_rowadr'],
+                    eq_act.reshape(-1),
+                    self._constants['solver_dims'],
+                    self._constants['solver_params'],
+                    w['workspace_J'],
+                    w['workspace_debug'],
+                    threads=(b,),
+                    group_size=(gs_b,),
+                )
+        w['force_outputs'].zero_()
+        if self._fast_needs_lam_clear and nr > 0:
+            w['workspace_debug'].view(b, self._debug_stride)[:, 3 * nr:4 * nr].zero_()
+        mass_in = mass_blocks if mass_blocks is not None else mass
+        arm_in = tendon_armature_blocks if tendon_armature_blocks is not None else w['fast_zero_armature']
+        warm_in = qacc_warmstart if qacc_warmstart is not None else qacc_smooth
+        self._fast_solve_kernel(
+            mass_in.reshape(-1),
+            arm_in.reshape(-1),
+            qacc_smooth.reshape(-1),
+            warm_in.reshape(-1),
+            qpos.reshape(-1),
+            qvel.reshape(-1),
+            eq_act.reshape(-1),
+            w['contact_jacobian'],
+            w['contact_row_data'],
+            w['contact_pair_count'],
+            w['workspace_J'],
+            w['workspace_debug'],
+            w['fast_scratch'],
+            w['fast_int_scratch'],
+            w['out_force'],
+            w['out_acc'],
+            w['out_status'],
+            w['out_diagnostics'],
+            w['out_contact_force'],
+            self._constants['solver_dims'],
+            self._fast_int_const,
+            self._fast_float_const,
+            threads=(b * 32,),
+            group_size=(32,),
+        )
+        return self._fast_result_views
 
     def refresh_position_references(self, position_context, qvel, surface_velocity=None, extra_aref=None, world_mask=None):
         """Refresh canonical row references while preserving cached position rows.

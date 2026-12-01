@@ -304,3 +304,75 @@ kernel void rk4_combine_rates(
   weighted_acc[index]=kin_value(a);
   weighted_acc_low[index]=kin_value(kin_sub(a,kin_dd(weighted_acc[index])));
 }
+
+// Fast in-place hardware-float32 semi-implicit Euler integrator for RL stepping.
+// Commits qpos, qvel, qacc_state, qacc_warmstart, and time in a single kernel launch.
+kernel void semi_implicit_euler_inplace_fast_f32(
+    device float* qpos [[buffer(0)]],
+    device float* qvel [[buffer(1)]],
+    device const float* integration_acc [[buffer(2)]],
+    device const float* report_acc [[buffer(3)]],
+    device float* qacc_state [[buffer(4)]],
+    device float* qacc_warmstart [[buffer(5)]],
+    device float* time [[buffer(6)]],
+    device int* status [[buffer(7)]],
+    device const int* joint_type [[buffer(8)]],
+    device const int* joint_qposadr [[buffer(9)]],
+    device const int* joint_dofadr [[buffer(10)]],
+    device const float* next_velocity [[buffer(11)]],
+    device const float* position_velocity [[buffer(12)]],
+    constant int* dims [[buffer(13)]],
+    constant float* timestep [[buffer(14)]],
+    constant int& mode [[buffer(15)]],
+    uint world [[thread_position_in_grid]]) {
+  uint nq = uint(dims[0]);
+  uint nv = uint(dims[1]);
+  uint njnt = uint(dims[2]);
+  uint batch = uint(dims[3]);
+  if (world >= batch) return;
+  if (status[world] != 0) return;
+
+  uint qb = world * nq;
+  uint vb = world * nv;
+  float dt = timestep[0];
+
+  for (uint i = 0; i < nv; ++i) {
+    float ra = report_acc[vb + i];
+    qacc_state[vb + i] = ra;
+    qacc_warmstart[vb + i] = ra;
+    float nv_i = (mode & 1) ? next_velocity[vb + i]
+                            : fma(dt, integration_acc[vb + i], qvel[vb + i]);
+    qvel[vb + i] = nv_i;
+  }
+
+  for (uint j = 0; j < njnt; ++j) {
+    int type = joint_type[j];
+    uint pa = uint(joint_qposadr[j]);
+    uint da = uint(joint_dofadr[j]);
+    if (type == 0) {
+      for (uint k = 0; k < 3; ++k) {
+        float pv = (mode & 2) ? position_velocity[vb + da + k] : qvel[vb + da + k];
+        qpos[qb + pa + k] = fma(dt, pv, qpos[qb + pa + k]);
+      }
+      pa += 3;
+      da += 3;
+    }
+    if (type == 0 || type == 1) {
+      float4 q = float4(qpos[qb + pa], qpos[qb + pa + 1], qpos[qb + pa + 2], qpos[qb + pa + 3]);
+      float3 omega = (mode & 2)
+          ? float3(position_velocity[vb + da], position_velocity[vb + da + 1], position_velocity[vb + da + 2])
+          : float3(qvel[vb + da], qvel[vb + da + 1], qvel[vb + da + 2]);
+      bool ok = true;
+      float4 inc = quat_increment(omega, dt, ok);
+      float4 qnext = quat_multiply(quat_normalize_stable(q), inc);
+      qpos[qb + pa + 0] = qnext.x;
+      qpos[qb + pa + 1] = qnext.y;
+      qpos[qb + pa + 2] = qnext.z;
+      qpos[qb + pa + 3] = qnext.w;
+    } else if (type == 2 || type == 3) {
+      float pv = (mode & 2) ? position_velocity[vb + da] : qvel[vb + da];
+      qpos[qb + pa] = fma(dt, pv, qpos[qb + pa]);
+    }
+  }
+  time[world] = time[world] + dt;
+}

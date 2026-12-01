@@ -11325,8 +11325,10 @@ kernel void tendon_constraint_rows(
   if (uint(world)>=uint(batch)) return;
   if (!cc_solver_world_enabled(dims, int(world))) return;
   if (nr<=0||nv<=0) return;
+  bool compact_debug=(dims[7]&1024)!=0;
+  int rpb=compact_debug ? 0 : nr*nr;
   device float* Jw = ccj_world(workspace_J, int(world), nr, nv, dims);
-  device float* dbg = workspace_debug + uint(world)*uint(max(dims[21], nr*nr+7*nr));
+  device float* dbg = workspace_debug + uint(world)*uint(max(dims[21], rpb+7*nr));
   uint vbase=uint(world)*uint(max(nv,1)), qbase=uint(world)*uint(max(nq,1));
   uint tbase=uint(world)*uint(max(nt,1));
   // This kernel owns only the reserved tendon interval [ten_base,
@@ -11337,12 +11339,12 @@ kernel void tendon_constraint_rows(
   int ten_stop = min(nr, ten_base + max(dims[17], 0));
   for (int r=max(0, ten_base);r<ten_stop;++r) {
     for (int d=0; d<nv; ++d) ccj_set(Jw, r, d, 0.0f, nv);
-    dbg[nr*nr+r]=0.0f;
-    dbg[nr*nr+nr+r]=0.0f;
-    dbg[nr*nr+4*nr+r]=0.0f;
-    dbg[nr*nr+5*nr+r]=0.0f;
-    dbg[nr*nr+6*nr+r]=0.0f;
-    dbg[nr*nr+2*nr+r]=0.0f;
+    dbg[rpb+r]=0.0f;
+    dbg[rpb+nr+r]=0.0f;
+    dbg[rpb+4*nr+r]=0.0f;
+    dbg[rpb+5*nr+r]=0.0f;
+    dbg[rpb+6*nr+r]=0.0f;
+    dbg[rpb+2*nr+r]=0.0f;
   }
   // Tendon equalities live in the equality prefix, so clear only those
   // producer-owned rows while preserving activity and bounds emitted by the
@@ -11352,12 +11354,12 @@ kernel void tendon_constraint_rows(
       int row = eq_rowadr[e];
       if (row >= 0 && row < nr) {
         for (int d=0; d<nv; ++d) ccj_set(Jw, row, d, 0.0f, nv);
-        dbg[nr*nr+row]=0.0f;
-        dbg[nr*nr+nr+row]=0.0f;
-        dbg[nr*nr+2*nr+row]=0.0f;
-        dbg[nr*nr+4*nr+row]=0.0f;
-        dbg[nr*nr+5*nr+row]=0.0f;
-        dbg[nr*nr+6*nr+row]=0.0f;
+        dbg[rpb+row]=0.0f;
+        dbg[rpb+nr+row]=0.0f;
+        dbg[rpb+2*nr+row]=0.0f;
+        dbg[rpb+4*nr+row]=0.0f;
+        dbg[rpb+5*nr+row]=0.0f;
+        dbg[rpb+6*nr+row]=0.0f;
       }
     }
   }
@@ -11388,11 +11390,11 @@ kernel void tendon_constraint_rows(
         float R, ar;
         reference_params(ten_solref_fri+t*2, ten_solimp_fri+t*5, 0, 0.0f, 0.0f,
           vel, ten_invweight0[t], true, timestep, refsafe, R, ar);
-        dbg[nr*nr+2*nr+row]=impedance_at(ten_solimp_fri+t*5, 0, 0.0f, 0.0f);
-        dbg[nr*nr+row]=R; dbg[nr*nr+nr+row]=ar;
-        dbg[nr*nr+4*nr+row]=-ten_frictionloss[t];
-        dbg[nr*nr+5*nr+row]=ten_frictionloss[t];
-        dbg[nr*nr+6*nr+row]=1.0f;
+        dbg[rpb+2*nr+row]=impedance_at(ten_solimp_fri+t*5, 0, 0.0f, 0.0f);
+        dbg[rpb+row]=R; dbg[rpb+nr+row]=ar;
+        dbg[rpb+4*nr+row]=-ten_frictionloss[t];
+        dbg[rpb+5*nr+row]=ten_frictionloss[t];
+        dbg[rpb+6*nr+row]=1.0f;
       }
     }
     // Limit rows (pinned: J scaled by -side, dist=side*(range-value)).
@@ -11414,12 +11416,12 @@ kernel void tendon_constraint_rows(
             float R, ar;
             reference_params(ten_solref_lim+t*2, ten_solimp_lim+t*5, 0, dist,
               ten_margin[t], -side*vel, ten_invweight0[t], false, timestep, refsafe, R, ar);
-            dbg[nr*nr+2*nr+row]=impedance_at(
+            dbg[rpb+2*nr+row]=impedance_at(
                 ten_solimp_lim+t*5, 0, dist, ten_margin[t]);
-            dbg[nr*nr+row]=R; dbg[nr*nr+nr+row]=ar;
-            dbg[nr*nr+4*nr+row]=0.0f;
-            dbg[nr*nr+5*nr+row]=INFINITY;
-            dbg[nr*nr+6*nr+row]=1.0f;
+            dbg[rpb+row]=R; dbg[rpb+nr+row]=ar;
+            dbg[rpb+4*nr+row]=0.0f;
+            dbg[rpb+5*nr+row]=INFINITY;
+            dbg[rpb+6*nr+row]=1.0f;
           }
         }
       }
@@ -11480,19 +11482,21 @@ kernel void tendon_constraint_rows(
     if (refsafe&&r0>0.0f) r0=max(r0,2.0f*timestep);
     float K=r0>0.0f?1.0f/max(1e-15f,d_width*d_width*r0*r0*r1*r1):-r0/max(1e-15f,d_width*d_width);
     float B=r1>0.0f?2.0f/max(1e-15f,d_width*r0):-r1/d_width;
-    dbg[nr*nr+row]=max(1e-15f,(1.0f-imp)*diag/imp);
+    dbg[rpb+row]=max(1e-15f,(1.0f-imp)*diag/imp);
     EqFloatPair aref_pair=eq_aref_pair(eq_sol_params, e,
         {pos, 0.0f}, {vel, 0.0f}, imp_pair, 0.0f, refsafe, timestep);
-    dbg[nr*nr+nr+row]=aref_pair.hi;
-    dbg[nr*nr+2*nr+row]=imp;
-    int solver_metadata=dims[24]+nr*10;
-    device float* solver_scratch=dbg+nr*nr+7*nr;
-    device float* pair_tail=solver_scratch+dims[solver_metadata+15];
-    device float* aref_low=pair_tail+8*max(nv,1)+2*max(nr,1);
-    aref_low[row]=aref_pair.lo;
-    dbg[nr*nr+4*nr+row]=-INFINITY;
-    dbg[nr*nr+5*nr+row]=INFINITY;
-    dbg[nr*nr+6*nr+row]=1.0f;
+    dbg[rpb+nr+row]=aref_pair.hi;
+    dbg[rpb+2*nr+row]=imp;
+    if (!compact_debug) {
+      int solver_metadata=dims[24]+nr*10;
+      device float* solver_scratch=dbg+nr*nr+7*nr;
+      device float* pair_tail=solver_scratch+dims[solver_metadata+15];
+      device float* aref_low=pair_tail+8*max(nv,1)+2*max(nr,1);
+      aref_low[row]=aref_pair.lo;
+    }
+    dbg[rpb+4*nr+row]=-INFINITY;
+    dbg[rpb+5*nr+row]=INFINITY;
+    dbg[rpb+6*nr+row]=1.0f;
   }
 }
 

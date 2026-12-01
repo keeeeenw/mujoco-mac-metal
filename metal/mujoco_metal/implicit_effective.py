@@ -221,6 +221,9 @@ class MetalEffectiveImplicitSolve:
         self.batch_size = int(component_solver.batch_size)
         self.nv = int(component_solver.nv)
         self.edge_count = int(rows.size)
+        self._is_diagonal = bool(np.array_equal(rows, cols))
+        self._edge_rows_host = np.array(rows, dtype=np.int32, copy=True)
+        self._edge_cols_host = np.array(cols, dtype=np.int32, copy=True)
         self._device = torch.device('mps')
         self.krylov_dimension = min(max(self.nv, 1), DEFAULT_GMRES_RESTART_DIMENSION) if krylov_dimension is None else krylov_dimension
         self.max_iterations = max(self.nv, 1) if max_iterations is None else max_iterations
@@ -344,25 +347,158 @@ class MetalEffectiveImplicitSolve:
         w['solution'].zero_()
         component_status = self._solver._workspace['factor_status'][:, :self._solver.ncomponent]
         self._solver.merge_world_status(component_status, w['status'])
-        self._library.effective_validate_edge_values(w['edge_values'].reshape(-1), self._dims, w['status'], threads=(B,), group_size=(1,))
+        tg_b = min(64, max(B, 1))
+        tg_bn = min(64, max(B * n, 1))
+        self._library.effective_validate_edge_values(w['edge_values'].reshape(-1), self._dims, w['status'], threads=(B,), group_size=(tg_b,))
         preconditioned_rhs, component_status = self._solver.solve_factored_vector_device(rhs)
         self._solver.merge_world_status(component_status, w['status'])
         w['cycle_stop'].fill_(2)
-        self._library.effective_gmres_prepare_cycle(preconditioned_rhs.reshape(-1), w['active_dof'].reshape(-1), self._dims, w['status'], w['done'], w['cycle_iterations'], w['cycle_stop'], w['basis'].reshape(-1), w['hessenberg'].reshape(-1), w['givens_cos'].reshape(-1), w['givens_sin'].reshape(-1), w['residual_rhs'].reshape(-1), w['rhs_norms'], threads=(B,), group_size=(1,))
+        self._library.effective_gmres_prepare_cycle(preconditioned_rhs.reshape(-1), w['active_dof'].reshape(-1), self._dims, w['status'], w['done'], w['cycle_iterations'], w['cycle_stop'], w['basis'].reshape(-1), w['hessenberg'].reshape(-1), w['givens_cos'].reshape(-1), w['givens_sin'].reshape(-1), w['residual_rhs'].reshape(-1), w['rhs_norms'], threads=(B,), group_size=(tg_b,))
 
         def complete_stopped_cycles():
-            self._library.effective_gmres_finish_cycle(w['basis'].reshape(-1), w['hessenberg'].reshape(-1), w['residual_rhs'].reshape(-1), w['cycle_iterations'], w['cycle_stop'], w['done'], w['status'], self._dims, w['coefficients'].reshape(-1), w['solution'].reshape(-1), w['residual'], threads=(B,), group_size=(1,))
+            self._library.effective_gmres_finish_cycle(w['basis'].reshape(-1), w['hessenberg'].reshape(-1), w['residual_rhs'].reshape(-1), w['cycle_iterations'], w['cycle_stop'], w['done'], w['status'], self._dims, w['coefficients'].reshape(-1), w['solution'].reshape(-1), w['residual'], threads=(B,), group_size=(tg_b,))
             mass_product = self._solver.run_mass_matvec_device(mass_blocks, w['solution'][:, :n], dof_ids=dof_ids, counts=counts, tendon_armature_blocks=tendon_armature_blocks, diagonal_add=diagonal_add)
-            self._library.effective_coo_vector_matvec(w['solution'].reshape(-1), w['edge_values'].reshape(-1), self._edge_rows, self._edge_cols, w['active_dof'].reshape(-1), self._dims, w['coo_product'].reshape(-1), threads=(B * n,), group_size=(1,))
-            self._library.effective_gmres_true_residual(rhs.reshape(-1), mass_product.reshape(-1), w['coo_product'].reshape(-1), w['active_dof'].reshape(-1), self._dims, self._params, w['status'], w['done'], w['iterations'], w['residual_vector'].reshape(-1), w['residual'], w['rhs_norms'], w['solution'].reshape(-1), w['cycle_iterations'], w['cycle_stop'], threads=(B,), group_size=(1,))
+            self._library.effective_coo_vector_matvec(w['solution'].reshape(-1), w['edge_values'].reshape(-1), self._edge_rows, self._edge_cols, w['active_dof'].reshape(-1), self._dims, w['coo_product'].reshape(-1), threads=(B * n,), group_size=(tg_bn,))
+            self._library.effective_gmres_true_residual(rhs.reshape(-1), mass_product.reshape(-1), w['coo_product'].reshape(-1), w['active_dof'].reshape(-1), self._dims, self._params, w['status'], w['done'], w['iterations'], w['residual_vector'].reshape(-1), w['residual'], w['rhs_norms'], w['solution'].reshape(-1), w['cycle_iterations'], w['cycle_stop'], threads=(B,), group_size=(tg_b,))
             preconditioned_residual, component_status = self._solver.solve_factored_vector_device(w['residual_vector'][:, :n])
             self._solver.merge_world_status(component_status, w['status'])
-            self._library.effective_gmres_prepare_cycle(preconditioned_residual.reshape(-1), w['active_dof'].reshape(-1), self._dims, w['status'], w['done'], w['cycle_iterations'], w['cycle_stop'], w['basis'].reshape(-1), w['hessenberg'].reshape(-1), w['givens_cos'].reshape(-1), w['givens_sin'].reshape(-1), w['residual_rhs'].reshape(-1), w['rhs_norms'], threads=(B,), group_size=(1,))
+            self._library.effective_gmres_prepare_cycle(preconditioned_residual.reshape(-1), w['active_dof'].reshape(-1), self._dims, w['status'], w['done'], w['cycle_iterations'], w['cycle_stop'], w['basis'].reshape(-1), w['hessenberg'].reshape(-1), w['givens_cos'].reshape(-1), w['givens_sin'].reshape(-1), w['residual_rhs'].reshape(-1), w['rhs_norms'], threads=(B,), group_size=(tg_b,))
         for _slot in range(self.max_iterations):
             complete_stopped_cycles()
-            self._library.effective_coo_matvec(w['basis'].reshape(-1), w['edge_values'].reshape(-1), self._edge_rows, self._edge_cols, w['active_dof'].reshape(-1), w['cycle_iterations'], self._dims, w['status'], w['done'], w['cycle_stop'], w['coo_product'].reshape(-1), threads=(B * n,), group_size=(1,))
+            self._library.effective_coo_matvec(w['basis'].reshape(-1), w['edge_values'].reshape(-1), self._edge_rows, self._edge_cols, w['active_dof'].reshape(-1), w['cycle_iterations'], self._dims, w['status'], w['done'], w['cycle_stop'], w['coo_product'].reshape(-1), threads=(B * n,), group_size=(tg_bn,))
             preconditioned_dv, component_status = self._solver.solve_factored_vector_device(w['coo_product'][:, :n])
             self._solver.merge_world_status(component_status, w['status'])
-            self._library.effective_gmres_arnoldi(w['basis'].reshape(-1), preconditioned_dv.reshape(-1), w['active_dof'].reshape(-1), self._dims, self._params, w['status'], w['done'], w['cycle_iterations'], w['cycle_stop'], w['iterations'], w['hessenberg'].reshape(-1), w['givens_cos'].reshape(-1), w['givens_sin'].reshape(-1), w['residual_rhs'].reshape(-1), w['work'].reshape(-1), w['rhs_norms'], threads=(B,), group_size=(1,))
+            self._library.effective_gmres_arnoldi(w['basis'].reshape(-1), preconditioned_dv.reshape(-1), w['active_dof'].reshape(-1), self._dims, self._params, w['status'], w['done'], w['cycle_iterations'], w['cycle_stop'], w['iterations'], w['hessenberg'].reshape(-1), w['givens_cos'].reshape(-1), w['givens_sin'].reshape(-1), w['residual_rhs'].reshape(-1), w['work'].reshape(-1), w['rhs_norms'], threads=(B,), group_size=(tg_b,))
         complete_stopped_cycles()
+        return (w['solution'][:, :n], w['status'], w['residual'], w['iterations'])
+
+    def _ensure_fast_comp_map(self, is_symmetric: bool):
+        cache = getattr(self, '_fast_comp_map_cache', None)
+        if cache is None:
+            cache = {}
+            self._fast_comp_map_cache = cache
+        key = bool(is_symmetric)
+        entry = cache.get(key)
+        if entry is not None:
+            return entry
+        packed = getattr(self._solver, '_packed_host', None)
+        ncomp = int(self._solver.ncomponent)
+        nv = int(self.nv)
+        if packed is None or nv == 0 or ncomp == 0:
+            entry = {'eligible': nv == 0}
+            cache[key] = entry
+            return entry
+        dof_base = ncomp + 1
+        dof_to_comp = np.full(nv, -1, dtype=np.int32)
+        dof_to_local = np.full(nv, -1, dtype=np.int32)
+        for c in range(ncomp):
+            b_idx, e_idx = int(packed[c]), int(packed[c + 1])
+            for loc, pos in enumerate(range(b_idx, e_idx)):
+                d = int(packed[dof_base + pos])
+                dof_to_comp[d] = c
+                dof_to_local[d] = loc
+        rows = self._edge_rows_host
+        cols = self._edge_cols_host
+        all_in_comp = True
+        for r, col in zip(rows, cols):
+            if dof_to_comp[int(r)] < 0 or dof_to_comp[int(r)] != dof_to_comp[int(col)]:
+                all_in_comp = False
+                break
+        if not all_in_comp or (not is_symmetric and not self._is_diagonal):
+            entry = {'eligible': False}
+            cache[key] = entry
+            return entry
+        lookup = {(int(r), int(col)): slot for slot, (r, col) in enumerate(zip(rows, cols))}
+        comp_offsets = np.zeros(ncomp + 1, dtype=np.int32)
+        meta_list = []
+        for c in range(ncomp):
+            b_idx, e_idx = int(packed[c]), int(packed[c + 1])
+            w = e_idx - b_idx
+            dofs = packed[dof_base + b_idx : dof_base + e_idx]
+            for i in range(w):
+                di = int(dofs[i])
+                for j in range(w):
+                    dj = int(dofs[j])
+                    src_pair = (max(di, dj), min(di, dj)) if is_symmetric else (di, dj)
+                    slot = lookup.get(src_pair, -1)
+                    if slot >= 0:
+                        meta_list.append(i * w + j)
+                        meta_list.append(slot)
+            comp_offsets[c + 1] = len(meta_list) // 2
+        if not meta_list:
+            meta_arr = np.zeros(2, dtype=np.int32)
+        else:
+            meta_arr = np.asarray(meta_list, dtype=np.int32)
+        torch = self._torch
+        eff_dims = torch.tensor(
+            [nv, ncomp, self.batch_size, int(self._solver.nnz), 1, max(self.edge_count, 1)],
+            dtype=torch.int32,
+            device=self._device,
+        )
+        entry = {
+            'eligible': True,
+            'offsets': torch.as_tensor(comp_offsets, dtype=torch.int32, device=self._device),
+            'meta': torch.as_tensor(meta_arr, dtype=torch.int32, device=self._device),
+            'dims': eff_dims,
+        }
+        cache[key] = entry
+        return entry
+
+    def can_solve_in_components(self, *, is_symmetric: bool = False) -> bool:
+        return bool(self._ensure_fast_comp_map(bool(is_symmetric)).get('eligible', False))
+
+    def solve_fast_device(self, mass_blocks, rhs, edge_values, timestep, *, dof_ids=None, counts=None, tendon_armature_blocks=None, diagonal_add=None, relative_tolerance=1e-05, absolute_tolerance=1e-07, is_symmetric=False):
+        """Fast `(M - timestep*D)x=rhs` solver using fused block-sparse LDL^T when `D` stays within components."""
+        torch = self._torch
+        n, B = (self.nv, self.batch_size)
+        w = self._workspace
+        if n == 0:
+            w['status'].zero_()
+            return (torch.zeros((B, 0), dtype=torch.float32, device=self._device), w['status'], w['residual'], w['iterations'])
+        if dof_ids is None and counts is None and diagonal_add is None:
+            fmap = self._ensure_fast_comp_map(bool(is_symmetric))
+            if fmap.get('eligible', False):
+                sw = self._solver._workspace
+                out = sw['single_output']
+                w['status'].zero_()
+                flags = 1 if tendon_armature_blocks is not None else 0
+                arm_in = tendon_armature_blocks if tendon_armature_blocks is not None else sw['zero_blocks']
+                self._solver._library.solve_effective_components_fast_f32(
+                    mass_blocks.reshape(-1),
+                    arm_in.reshape(-1),
+                    rhs.reshape(-1),
+                    edge_values.reshape(-1),
+                    fmap['offsets'],
+                    fmap['meta'],
+                    self._solver._component_layout,
+                    sw['factor'],
+                    out.reshape(-1),
+                    w['status'],
+                    fmap['dims'],
+                    float(timestep),
+                    flags,
+                    threads=(B * self._solver.ncomponent * 32,),
+                    group_size=(32,),
+                )
+                return (out[:, :n], w['status'], w['residual'], w['iterations'])
+        if not self._is_diagonal:
+            return self.solve_device(mass_blocks, rhs, edge_values, timestep, dof_ids=dof_ids, counts=counts, tendon_armature_blocks=tendon_armature_blocks, diagonal_add=diagonal_add, relative_tolerance=relative_tolerance, absolute_tolerance=absolute_tolerance)
+        self._dims[0] = n
+        self._dims[1] = self.edge_count
+        self._dims[2] = B
+        self._params[0] = float(timestep)
+        w['status'].zero_()
+        w['residual'].zero_()
+        w['iterations'].zero_()
+        diag_buf = self._solver._workspace['diagonal_add']
+        if diagonal_add is None:
+            diag_buf.zero_()
+        else:
+            diag_buf[:, :n].copy_(diagonal_add)
+        tg_b = min(64, max(B, 1))
+        if self.edge_count > 0:
+            self._library.effective_scatter_diagonal(edge_values.reshape(-1), self._edge_rows, self._dims, self._params, diag_buf.reshape(-1), w['status'], threads=(B,), group_size=(tg_b,))
+        sol, comp_status = self._solver.solve_single_rhs_device(mass_blocks, rhs, dof_ids=dof_ids, counts=counts, tendon_armature_blocks=tendon_armature_blocks, diagonal_add=diag_buf[:, :n], allow_indefinite=True, fast_math=True)
+        self._solver.merge_world_status(comp_status, w['status'])
+        w['solution'][:, :n].copy_(sol)
         return (w['solution'][:, :n], w['status'], w['residual'], w['iterations'])

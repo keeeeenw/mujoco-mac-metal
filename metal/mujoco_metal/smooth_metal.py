@@ -132,6 +132,7 @@ class MetalSmoothDynamics:
         self._pose_finite_residual_kernel = self._library.pose_finite_residual_status
         self._bias_library = compile_metal_shader(_BIAS_SHADER.read_text(), torch)
         self._bias_kernel = self._bias_library.smooth_bias
+        self._fast_bias_kernel = self._bias_library.smooth_bias_fast_f32
         self._bias_deriv_kernel = self._bias_library.smooth_bias_derivative
         self._source_rigid = SourceRigidDynamics(self.model, torch, self._fk._device, np.asarray(model.dof_armature, dtype=np.float64) + arm_fold, _original013_created=_original013_created, _original013_owner=_original013_owner + '._source_rigid' if _original013_owner is not None else None)
         self._bias_derivative_layout = velocity_derivative_layout
@@ -330,7 +331,7 @@ class MetalSmoothDynamics:
         bias_args = [arrays['body_parentid'], arrays['body_dofadr'], arrays['body_dofnum'], arrays['body_jntadr'], arrays['body_jntnum'], arrays['dof_bodyid'], arrays['jnt_type'], arrays['jnt_dofadr'], arrays['gravity'], cdof.reshape(-1) if self.model.nv else w['cdof'], local_inertia.reshape(-1), w['disableflags'], qvel_flat, w['cvel'], w['cdof_dot'], w['cacc'], w['body_force'], w['bias'], w['bias_low'], w['cvel_low'], w['cdof_dot_low'], w['cacc_low'], w['body_force_low'], w['bias_dims'], lists['body_ids'], lists['parent_ids'], lists['dof_ids'], lists['body_mask'], lists['counts'], lists['list_dims'], world_mask]
         if len(bias_args) != 31:
             raise RuntimeError('native smooth bias shader buffer ABI mismatch')
-        self._bias_kernel(*bias_args, threads=(batch,), group_size=(1,))
+        self._bias_kernel(*bias_args, threads=(batch,), group_size=(min(64, max(batch, 1)),))
         self._source_rigid.velocity(qvel_flat, w, lists, world_mask, position_packet=source_context)
         nv, nb = (self.model.nv, self.model.nbody)
         return {'qfrc_bias': w['bias'][:batch * nv].reshape(batch, nv), 'qfrc_bias_low': w['bias_low'][:batch * nv].reshape(batch, nv), 'cvel': w['cvel'][:batch * nb * 6].reshape(batch, nb, 6), 'cdof_dot': w['cdof_dot'][:batch * nv * 6].reshape(batch, nv, 6)}
@@ -489,18 +490,19 @@ class MetalSmoothDynamics:
         w, arrays = (self._workspace, self._arrays)
         if world_mask is None:
             world_mask = self._fk._workspace['outputs']['all_world_mask']
+        gs = (min(64, max(batch, 1)),)
         if internal_pose_values:
             pose_buffers = []
             for name in ('body_pos', 'body_quat', 'geom_pos', 'geom_quat', 'site_pos', 'site_quat', 'inertial_pos', 'inertial_quat', 'joint_anchor', 'joint_axis', 'geom_xmat', 'geom_xmat_low', 'geom_xmat_tail', 'geom_quat_low', 'geom_quat_tail'):
                 value = poses[name]
                 pose_buffers.append(value.reshape(-1) if value.numel() else w['mass_sparse_product'])
-            self._pose_finite_kernel(*pose_buffers, w['pose_finite_dims'], w['pose_status'], world_mask, threads=(batch,), group_size=(1,))
+            self._pose_finite_kernel(*pose_buffers, w['pose_finite_dims'], w['pose_status'], world_mask, threads=(batch,), group_size=gs)
             residual_buffers = []
             for kind in ('body', 'geom', 'site', 'inertial'):
                 for field in (f'{kind}_pos_low', f'{kind}_pos_tail', f'{kind}_quat_low', f'{kind}_quat_tail'):
                     value = poses[field]
                     residual_buffers.append(value.reshape(-1) if value.numel() else w['mass_sparse_product'])
-            self._pose_finite_residual_kernel(*residual_buffers, w['pose_finite_dims'], w['pose_status'], world_mask, threads=(batch,), group_size=(1,))
+            self._pose_finite_residual_kernel(*residual_buffers, w['pose_finite_dims'], w['pose_status'], world_mask, threads=(batch,), group_size=gs)
         else:
             w['pose_status'].zero_()
         selected_mass_storage = w['mass_storage'] if 'mass_storage' in w else self._mass_storage
@@ -517,8 +519,8 @@ class MetalSmoothDynamics:
         w['mass_layout_dims'][5:5 + batch].copy_(world_mask)
         if len(args) != 31:
             raise RuntimeError('native dense mass shader buffer ABI mismatch')
-        self._kernel(*args, threads=(batch,), group_size=(1,))
-        self._simple_mass_kernel(mass_output, arrays['dof_simplenum'], arrays['dof_M0'], lists['dof_ids'], lists['counts'], lists['list_dims'], self._tree_layout_device, w['mass_dims'], w['mass_layout_dims'], w['mass_low'], arrays['dof_M0_low'], threads=(batch,), group_size=(1,))
+        self._kernel(*args, threads=(batch,), group_size=gs)
+        self._simple_mass_kernel(mass_output, arrays['dof_simplenum'], arrays['dof_M0'], lists['dof_ids'], lists['counts'], lists['list_dims'], self._tree_layout_device, w['mass_dims'], w['mass_layout_dims'], w['mass_low'], arrays['dof_M0_low'], threads=(batch,), group_size=gs)
         self._source_rigid.position(poses, w, lists, self._tree_layout_device)
         if _position_only:
             w['bias'].zero_()
@@ -557,6 +559,48 @@ class MetalSmoothDynamics:
             if tendon_armature_output is not None:
                 result['tendon_armature_blocks'] = tendon_armature_output[:batch * self._tree_mass_nnz].reshape(batch, self._tree_mass_nnz)
         return result
+
+    def run_fast_device(self, qpos, qvel, mocap_pos=None, mocap_quat=None):
+        """Fast 4-kernel hardware float32 FK + CRBA + RNE pass for fast_math=True stepping."""
+        w, arrays = (self._workspace, self._arrays)
+        batch = w['batch_size']
+        nv, nb = (self.model.nv, self.model.nbody)
+        gs = (min(64, max(batch, 1)),)
+        poses = self._fk.run_fast_device(qpos, mocap_pos, mocap_quat)
+        selected_mass_storage = w['mass_storage']
+        mass_output = w['mass_blocks'] if selected_mass_storage == 'block_sparse' else w['mass']
+        lists = w['all_awake_lists']
+        mass_args = w.get('_fast_mass_args')
+        if mass_args is None:
+            w['mass_layout_dims'][5:5 + batch].fill_(1)
+            mass_args = [arrays[name] for name in ('body_parentid', 'body_rootid', 'body_treeid', 'body_jntadr', 'body_jntnum', 'dof_parentid', 'dof_bodyid', 'jnt_type', 'jnt_dofadr', 'body_mass', 'body_inertia', 'dof_armature')]
+            mass_args.extend([poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['inertial_quat'].reshape(-1), poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), mass_output, w['root_com'], w['cdof'], w['crb'], w['mass_dims'], w['local_inertia']])
+            mass_args.extend([lists['body_ids'], lists['parent_ids'], lists['dof_ids'], lists['counts'], lists['body_mask'], lists['list_dims']])
+            mass_args.extend([self._tree_layout_device, w['mass_layout_dims']])
+            w['_fast_mass_args'] = mass_args
+        self._kernel(*mass_args, threads=(batch,), group_size=gs)
+        if getattr(self, '_has_simple_dofs', None) is None:
+            self._has_simple_dofs = bool(int(arrays['dof_simplenum'].max().item()) > 0) if nv > 0 else False
+        if self._has_simple_dofs:
+            self._simple_mass_kernel(mass_output, arrays['dof_simplenum'], arrays['dof_M0'], lists['dof_ids'], lists['counts'], lists['list_dims'], self._tree_layout_device, w['mass_dims'], w['mass_layout_dims'], w['mass_low'], arrays['dof_M0_low'], threads=(batch,), group_size=gs)
+        qvel_flat = qvel.reshape(-1) if nv else w['qvel']
+        self._fast_bias_kernel(arrays['body_parentid'], arrays['body_dofadr'], arrays['body_dofnum'], arrays['body_jntadr'], arrays['body_jntnum'], arrays['dof_bodyid'], arrays['jnt_type'], arrays['jnt_dofadr'], arrays['gravity'], w['cdof'], w['local_inertia'], w['disableflags'], qvel_flat, w['cvel'], w['cdof_dot'], w['cacc'], w['body_force'], w['bias'], w['bias_dims'], threads=(batch,), group_size=gs)
+        fast_result = w.get('_fast_result')
+        if fast_result is None:
+            fast_result = {
+                'qfrc_bias': w['bias'][:batch * nv].reshape(batch, nv),
+                'poses': poses,
+                'cvel': w['cvel'][:batch * nb * 6].reshape(batch, nb, 6),
+                'root_com': w['root_com'][:batch * nb * 3].reshape(batch, nb, 3),
+                'cdof': w['cdof'][:batch * nv * 6].reshape(batch, nv, 6),
+                'cdof_dot': w['cdof_dot'][:batch * nv * 6].reshape(batch, nv, 6),
+            }
+            if selected_mass_storage == 'dense':
+                fast_result['mass_matrix'] = w['mass'][:batch * nv * nv].reshape(batch, nv, nv)
+            else:
+                fast_result['mass_blocks'] = w['mass_blocks'][:batch * self._tree_mass_nnz].reshape(batch, self._tree_mass_nnz)
+            w['_fast_result'] = fast_result
+        return fast_result
 
     def run_position_device(self, qpos, mocap_pos=None, mocap_quat=None, *, poses=None, awake_lists=None, tendon_J=None):
         """Run the native position stage without evaluating velocity dynamics.

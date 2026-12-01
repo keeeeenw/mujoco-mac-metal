@@ -311,15 +311,20 @@ class FreeBodyMidpointProgram:
                 raise ValueError(f'{name} must be contiguous float32 MPS with shape {shape}')
         nv = d.nv
         if eligible_mask is None:
-            self._eligibility.fill_(1)
+            if not getattr(self, '_elig_all_ones', False):
+                self._eligibility.fill_(1)
+                self._elig_all_ones = True
         elif not isinstance(eligible_mask, torch.Tensor) or eligible_mask.device.type != 'mps' or eligible_mask.dtype != torch.bool or (tuple(eligible_mask.shape) != (b, d.nfree)):
             raise ValueError('eligible_mask must be bool MPS[batch,nfree]')
         elif d.nfree:
             self._eligibility.copy_(eligible_mask)
+            self._elig_all_ones = False
         else:
-            self._eligibility.fill_(1)
+            if not getattr(self, '_elig_all_ones', False):
+                self._eligibility.fill_(1)
+                self._elig_all_ones = True
         eligibility = self._eligibility.reshape(-1)
         state_buffers = [x.reshape(-1) if x.numel() else self._empty for x in (qvel, effective_acceleration, physical_qacc, qfrc_total, body_quat)]
         outputs = [self._outputs[n].reshape(-1) if nv else self._empty for n in ('qvel_next', 'position_velocity', 'qacc')]
-        self._kernel(*state_buffers, self._arrays['dofadr'], self._arrays['bodyid'], self._arrays['mass'], self._arrays['inertia'], self._arrays['ipos'], self._arrays['iquat'], self._arrays['aligned'], self._gravity, *outputs, self._outputs['status'], self._dims, self._timestep, eligibility, threads=(b,), group_size=(1,))
+        self._kernel(*state_buffers, self._arrays['dofadr'], self._arrays['bodyid'], self._arrays['mass'], self._arrays['inertia'], self._arrays['ipos'], self._arrays['iquat'], self._arrays['aligned'], self._gravity, *outputs, self._outputs['status'], self._dims, self._timestep, eligibility, threads=(b,), group_size=(min(64, max(b, 1)),))
         return self._outputs

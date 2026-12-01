@@ -114,7 +114,7 @@ class MetalDenseSolve:
                 self._validate_tensor(retained, 'retained', (self.batch_size, self.nv))
             flags = self._awake_flags
             flags[1].fill_(int(retained is not None))
-            self._awake_kernel(mass.reshape(-1) if self.nv else self._empty_input, rhs.reshape(-1) if self.nv else self._empty_input, ids, counts, retained.reshape(-1) if retained is not None and self.nv else self._empty_input, self._factor, self._awake_work, self._solution, self._status, self._awake_dims, flags, world_mask, threads=(self.batch_size,), group_size=(1,))
+            self._awake_kernel(mass.reshape(-1) if self.nv else self._empty_input, rhs.reshape(-1) if self.nv else self._empty_input, ids, counts, retained.reshape(-1) if retained is not None and self.nv else self._empty_input, self._factor, self._awake_work, self._solution, self._status, self._awake_dims, flags, world_mask, threads=(self.batch_size,), group_size=(min(64, max(self.batch_size, 1)),))
             shape = (self.batch_size, self.nv) if self.nrhs == 1 else (self.batch_size, self.nv, self.nrhs)
             count = self.batch_size * self.nv * self.nrhs
             return (self._solution[:count].reshape(shape), self._status)
@@ -123,7 +123,7 @@ class MetalDenseSolve:
         if self.nv == 0:
             mass_buffer = self._empty_input
             rhs_buffer = self._empty_input
-        self._kernel(mass_buffer, rhs_buffer, self._factor, self._solution, self._status, self._dims, world_mask, threads=(self.batch_size,), group_size=(1,))
+        self._kernel(mass_buffer, rhs_buffer, self._factor, self._solution, self._status, self._dims, world_mask, threads=(self.batch_size,), group_size=(min(64, max(self.batch_size, 1)),))
         if self.nrhs == 1:
             solution = self._solution[:self.batch_size * self.nv].reshape(self.batch_size, self.nv)
         else:
@@ -171,7 +171,7 @@ class MetalDenseSolve:
         self._pair_dims[2].fill_(int(packed_ids) | (2 if mass_low is not None else 0))
         self._pair_dims[3].fill_(int(retained is not None))
         mass_low_arg = mass_low.reshape(-1) if mass_low is not None and self.nv else self._empty_input
-        self._pair_kernel(mass.reshape(-1) if self.nv else self._empty_input, rhs_hi.reshape(-1) if self.nv else self._empty_input, rhs_low.reshape(-1) if self.nv else self._empty_input, ids_arg, counts_arg, retained_arg, retained_low_arg, self._factor, self._pair_work, self._solution, self._solution_low, self._status, self._pair_dims, world_mask, mass_low_arg, threads=(self.batch_size,), group_size=(1,))
+        self._pair_kernel(mass.reshape(-1) if self.nv else self._empty_input, rhs_hi.reshape(-1) if self.nv else self._empty_input, rhs_low.reshape(-1) if self.nv else self._empty_input, ids_arg, counts_arg, retained_arg, retained_low_arg, self._factor, self._pair_work, self._solution, self._solution_low, self._status, self._pair_dims, world_mask, mass_low_arg, threads=(self.batch_size,), group_size=(min(64, max(self.batch_size, 1)),))
         count = self.batch_size * self.nv
         return (self._solution[:count].reshape(self.batch_size, self.nv), self._solution_low[:count].reshape(self.batch_size, self.nv), self._status)
 
@@ -276,7 +276,7 @@ class MetalFactorizedSolve(MetalDenseSolve):
         """Replace the stored factor, returning its borrowed per-world status."""
         self._validate_tensor(matrix, 'matrix', (self.batch_size, self.nv, self.nv))
         value = matrix.reshape(-1) if self.nv else self._empty_input
-        self._library.dense_factor(value, self._factor, self._pivots, self._factor_status, self._dims, threads=(self.batch_size,), group_size=(1,))
+        self._library.dense_factor(value, self._factor, self._pivots, self._factor_status, self._dims, threads=(self.batch_size,), group_size=(min(64, max(self.batch_size, 1)),))
         self._factor_ready = True
         return self._factor_status
 
@@ -287,7 +287,7 @@ class MetalFactorizedSolve(MetalDenseSolve):
         shape = (self.batch_size, self.nv) if self.nrhs == 1 else (self.batch_size, self.nv, self.nrhs)
         self._validate_tensor(rhs, 'rhs', shape)
         value = rhs.reshape(-1) if self.nv else self._empty_input
-        self._library.dense_solve_factored(self._factor, self._pivots, self._factor_status, value, self._solution, self._status, self._dims, threads=(self.batch_size,), group_size=(1,))
+        self._library.dense_solve_factored(self._factor, self._pivots, self._factor_status, value, self._solution, self._status, self._dims, threads=(self.batch_size,), group_size=(min(64, max(self.batch_size, 1)),))
         count = self.batch_size * self.nv * self.nrhs
         return (self._solution[:count].reshape(shape), self._status)
 

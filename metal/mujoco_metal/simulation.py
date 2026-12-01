@@ -132,10 +132,10 @@ def _compiled_sparse_mass_nnz(model):
     layout = compile_tree_mass_layout(model.body_treeid, model.dof_bodyid, tendon_treeid=model.tendon_treeid, tendon_treenum=model.tendon_treenum, tendon_armature=np.asarray(model.tendon_armature, dtype=np.float64) + inherited, tendon_j_rowadr=model.ten_J_rowadr, tendon_j_rownnz=model.ten_J_rownnz, tendon_j_colind=model.ten_J_colind, mass_rowadr=model.M_rowadr, mass_rownnz=model.M_rownnz, mass_colind=model.M_colind)
     return int(layout['nnz'])
 
-def _model_component_capacity_limits(model, batch_size):
+def _model_component_capacity_limits(model, batch_size, *, fast_math=False):
     """Compatibility alias for the shared model-sized host admission path."""
     from mujoco_metal.capacity import model_component_capacity_limits
-    return model_component_capacity_limits(model, batch_size)
+    return model_component_capacity_limits(model, batch_size, fast_math=fast_math)
 
 def _restore_system_buffers(current, saved):
     """Restore borrowed tensor storage in place, including fixed compaction maps."""
@@ -343,6 +343,28 @@ def _reset_plugins_transactionally(plugins, env_ids=None):
             raise RuntimeError('plugin reset failed and plugin rollback was rejected') from rollback_errors[0]
         raise
 
+class _NoopScope013:
+    def created(self, role, tensor):
+        return tensor
+
+
+class _NoopConstruction013:
+    def __init__(self):
+        self.scope = _NoopScope013()
+
+    def before_state_allocation(self, *args, **kwargs):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def finish_entry_authority(self):
+        return None
+
+
 class MetalSimulation:
     """Batched native MPS stepping for bounded, explicitly selected profiles.
 
@@ -364,13 +386,16 @@ class MetalSimulation:
   readback; use them outside the hot stepping loop.
   """
 
-    def __init__(self, model, batch_size=1, qpos=None, qvel=None, *, profile='contact_free_euler_v1', limits=None):
+    def __init__(self, model, batch_size=1, qpos=None, qvel=None, *, profile='contact_free_euler_v1', limits=None, fast_math=False):
         if not isinstance(model, mujoco.MjModel):
             raise TypeError('model must be a compiled mujoco.MjModel')
         if isinstance(batch_size, bool) or not isinstance(batch_size, numbers.Integral):
             raise TypeError('batch_size must be an integer')
         if batch_size <= 0:
             raise ValueError('batch_size must be positive')
+        if not isinstance(fast_math, bool):
+            raise TypeError('fast_math must be a bool')
+        self._fast_math = bool(fast_math)
         model = copy.copy(model)
         requested_profile_name = getattr(profile, 'name', profile)
         sparse_implicit_profiles = ('integrated_implicit_v1', 'integrated_implicitfast_v1')
@@ -378,6 +403,7 @@ class MetalSimulation:
         uses_component_mass = requested_profile_name in component_mass_profiles
         uses_sparse_implicit = requested_profile_name in sparse_implicit_profiles
         diag_exact_enabled = bool(int(model.opt.enableflags) & int(mujoco.mjtEnableBit.mjENBL_DIAGEXACT))
+        fast_single_rhs = self._fast_math and int(model.opt.solver) != int(mujoco.mjtSolver.mjSOL_PGS) and (not diag_exact_enabled)
         requested_mass_storage = 'block_sparse' if uses_component_mass else 'dense'
         velocity_derivative_layout = None
         if uses_sparse_implicit:
@@ -394,7 +420,7 @@ class MetalSimulation:
         batch_size = int(batch_size)
         self.limits = limits
         if self.limits is None and uses_component_mass:
-            self.limits = _model_component_capacity_limits(model, batch_size)
+            self.limits = _model_component_capacity_limits(model, batch_size, fast_math=self._fast_math)
         profile = validate_stepping_profile(model, profile=profile, limits=self.limits)
         needs_component_row_preflight = profile.name in component_mass_profiles
         needs_dense_diag_preflight = diag_exact_enabled and profile.name == 'integrated_euler_v1'
@@ -434,16 +460,16 @@ class MetalSimulation:
                     gmres_iterations = int(self.limits.gmres_max_iterations)
                 if self.limits is not None and self.limits.gmres_krylov_dimension is not None:
                     gmres_dimension = int(self.limits.gmres_krylov_dimension)
-                base_estimate = estimate_capacity(model, batch_size, lowered_rows.npairs, lowered_rows.ncontacts_max, lowered_rows.nr, mass_storage='block_sparse', diag_exact_rows=diag_exact_rows, diag_exact_cones=diag_exact_cones, touch_grid_contact_capacity=int(lowered_rows.ncontacts_max) if needs_touch_grid_preflight else None, touch_grid_pair_capacity=int(lowered_rows.npairs) if needs_touch_grid_preflight else None, bundled_cable_segments=bundled_cable_segments, magnetic_force_plugins=spatial_plugin_counts['magnetic'], site_feedback_plugins=spatial_plugin_counts['site_feedback'], native_actuator_user_workspace_bytes=actuator_user_workspace_bytes)
+                base_estimate = estimate_capacity(model, batch_size, lowered_rows.npairs, lowered_rows.ncontacts_max, lowered_rows.nr, mass_storage='block_sparse', diag_exact_rows=diag_exact_rows, diag_exact_cones=diag_exact_cones, touch_grid_contact_capacity=int(lowered_rows.ncontacts_max) if needs_touch_grid_preflight else None, touch_grid_pair_capacity=int(lowered_rows.npairs) if needs_touch_grid_preflight else None, bundled_cable_segments=bundled_cable_segments, magnetic_force_plugins=spatial_plugin_counts['magnetic'], site_feedback_plugins=spatial_plugin_counts['site_feedback'], native_actuator_user_workspace_bytes=actuator_user_workspace_bytes, fast_math=self._fast_math)
                 budget = int(self.limits.memory_budget_bytes) if self.limits is not None else 1 << 30
                 selection_base_bytes = _gmres_work_policy_bytes(base_estimate, model, batch_size)
                 available = max(budget - selection_base_bytes, 0)
                 gmres_dimension = select_gmres_krylov_dimension(batch=batch_size, nv=int(model.nv), edge_count=velocity_derivative_layout.edge_count, available_bytes=available, max_iterations=gmres_iterations, krylov_dimension=gmres_dimension)
-            validate_runtime_buffers(model, batch_size, rhs_capacity=max(int(sparse_rows) + 1, 1), mass_storage=requested_mass_storage, effective_edge_count=velocity_derivative_layout.edge_count if uses_sparse_implicit else None, effective_gmres_dimension=gmres_dimension if uses_sparse_implicit else None, effective_gmres_iterations=gmres_iterations if uses_sparse_implicit else None, diag_exact_rows=diag_exact_rows, diag_exact_cones=diag_exact_cones, touch_grid_contact_capacity=int(lowered_rows.ncontacts_max) if needs_touch_grid_preflight else None, touch_grid_pair_capacity=int(lowered_rows.npairs) if needs_touch_grid_preflight else None, bundled_cable_segments=bundled_cable_segments, magnetic_force_plugins=spatial_plugin_counts['magnetic'], site_feedback_plugins=spatial_plugin_counts['site_feedback'], native_actuator_user_workspace_bytes=actuator_user_workspace_bytes)
+            validate_runtime_buffers(model, batch_size, rhs_capacity=1 if fast_single_rhs else max(int(sparse_rows) + 1, 1), mass_storage=requested_mass_storage, effective_edge_count=velocity_derivative_layout.edge_count if uses_sparse_implicit else None, effective_gmres_dimension=gmres_dimension if uses_sparse_implicit else None, effective_gmres_iterations=gmres_iterations if uses_sparse_implicit else None, diag_exact_rows=diag_exact_rows, diag_exact_cones=diag_exact_cones, touch_grid_contact_capacity=int(lowered_rows.ncontacts_max) if needs_touch_grid_preflight else None, touch_grid_pair_capacity=int(lowered_rows.npairs) if needs_touch_grid_preflight else None, bundled_cable_segments=bundled_cable_segments, magnetic_force_plugins=spatial_plugin_counts['magnetic'], site_feedback_plugins=spatial_plugin_counts['site_feedback'], native_actuator_user_workspace_bytes=actuator_user_workspace_bytes)
             if needs_touch_grid_preflight or needs_cable_preflight:
                 from mujoco_metal.capacity import CapacityLimits, check_capacity
                 from mujoco_metal.capacity import estimate_capacity
-                estimate = estimate_capacity(model, batch_size, int(lowered_rows.npairs), int(lowered_rows.ncontacts_max), int(lowered_rows.nr), neq=int(lowered_rows.neq), nr_joint=int(lowered_rows.nr_joint), mass_storage=requested_mass_storage, effective_edge_count=velocity_derivative_layout.edge_count if uses_sparse_implicit else None, effective_gmres_dimension=gmres_dimension if uses_sparse_implicit else None, effective_gmres_iterations=gmres_iterations if uses_sparse_implicit else None, touch_grid_contact_capacity=int(lowered_rows.ncontacts_max) if needs_touch_grid_preflight else None, touch_grid_pair_capacity=int(lowered_rows.npairs) if needs_touch_grid_preflight else None, bundled_cable_segments=bundled_cable_segments, magnetic_force_plugins=spatial_plugin_counts['magnetic'], site_feedback_plugins=spatial_plugin_counts['site_feedback'], native_actuator_user_workspace_bytes=actuator_user_workspace_bytes)
+                estimate = estimate_capacity(model, batch_size, int(lowered_rows.npairs), int(lowered_rows.ncontacts_max), int(lowered_rows.nr), neq=int(lowered_rows.neq), nr_joint=int(lowered_rows.nr_joint), mass_storage=requested_mass_storage, effective_edge_count=velocity_derivative_layout.edge_count if uses_sparse_implicit else None, effective_gmres_dimension=gmres_dimension if uses_sparse_implicit else None, effective_gmres_iterations=gmres_iterations if uses_sparse_implicit else None, touch_grid_contact_capacity=int(lowered_rows.ncontacts_max) if needs_touch_grid_preflight else None, touch_grid_pair_capacity=int(lowered_rows.npairs) if needs_touch_grid_preflight else None, bundled_cable_segments=bundled_cable_segments, magnetic_force_plugins=spatial_plugin_counts['magnetic'], site_feedback_plugins=spatial_plugin_counts['site_feedback'], native_actuator_user_workspace_bytes=actuator_user_workspace_bytes, fast_math=self._fast_math)
                 check_capacity(_with_collision_allocation(estimate, model, lowered_rows), self.limits or CapacityLimits())
             self._effective_gmres_dimension = gmres_dimension
             self._effective_gmres_iterations = gmres_iterations
@@ -455,7 +481,7 @@ class MetalSimulation:
             from mujoco_metal.capacity import estimate_capacity
             from mujoco_metal.coupled_constraints import lower_coupled_constraints, _with_collision_allocation
             admission_rows = lowered_rows if needs_component_row_preflight or needs_dense_diag_preflight else lower_coupled_constraints(model, limits=self.limits, mass_storage=requested_mass_storage)
-            check_capacity(_with_collision_allocation(estimate_capacity(model, batch_size, int(admission_rows.npairs), int(admission_rows.ncontacts_max), int(admission_rows.nr), neq=int(admission_rows.neq), nr_joint=int(admission_rows.nr_joint), mass_storage=requested_mass_storage, effective_edge_count=velocity_derivative_layout.edge_count if uses_sparse_implicit else None, effective_gmres_dimension=self._effective_gmres_dimension, effective_gmres_iterations=self._effective_gmres_iterations, diag_exact_rows=diag_exact_rows if needs_component_row_preflight or needs_dense_diag_preflight else None, diag_exact_cones=diag_exact_cones if needs_component_row_preflight or needs_dense_diag_preflight else None), model, admission_rows), self.limits or CapacityLimits())
+            check_capacity(_with_collision_allocation(estimate_capacity(model, batch_size, int(admission_rows.npairs), int(admission_rows.ncontacts_max), int(admission_rows.nr), neq=int(admission_rows.neq), nr_joint=int(admission_rows.nr_joint), mass_storage=requested_mass_storage, effective_edge_count=velocity_derivative_layout.edge_count if uses_sparse_implicit else None, effective_gmres_dimension=self._effective_gmres_dimension, effective_gmres_iterations=self._effective_gmres_iterations, diag_exact_rows=diag_exact_rows if needs_component_row_preflight or needs_dense_diag_preflight else None, diag_exact_cones=diag_exact_cones if needs_component_row_preflight or needs_dense_diag_preflight else None, fast_math=self._fast_math), model, admission_rows), self.limits or CapacityLimits())
         is_integrated = profile.name in ('integrated_euler_v1', 'integrated_rk4_v1', 'integrated_implicit_v1', 'integrated_implicitfast_v1', 'integrated_scalable_v1')
         legacy_joint_rows = int(model.neq) + int(model.nv) + 2 * int(model.njnt) if profile.name == 'joint_constraints_euler_v1' else 0
         legacy_contact_rows = 0
@@ -470,7 +496,7 @@ class MetalSimulation:
             if batch_size > maximum:
                 raise ValueError('batch exceeds scalar motor int32 kernel index capacity')
         _validate_workspace_index_capacity(batch_size, {'qpos': batch_size * profile.nq, 'qvel': batch_size * profile.nv, 'zero_dof_actuator_qvel': batch_size if model.nu and (not model.nv) else 0, 'mass': batch_size * profile.nv * profile.nv if requested_mass_storage == 'dense' else batch_size * _compiled_sparse_mass_nnz(model), 'body_pos': batch_size * model.nbody * 3, 'body_quat': batch_size * model.nbody * 4, 'geom_pos': batch_size * model.ngeom * 3, 'geom_quat': batch_size * model.ngeom * 4, 'site_pos': batch_size * model.nsite * 3, 'site_quat': batch_size * model.nsite * 4, 'inertial_pos': batch_size * model.nbody * 3, 'inertial_quat': batch_size * model.nbody * 4, 'joint_anchor': batch_size * model.njnt * 3, 'joint_axis': batch_size * model.njnt * 3, 'root_com': batch_size * model.nbody * 3, 'cdof': batch_size * profile.nv * 6, 'crb': batch_size * model.nbody * 36, 'local_inertia': batch_size * model.nbody * 36, 'cvel': batch_size * model.nbody * 6, 'cdof_dot': batch_size * profile.nv * 6, 'cacc': batch_size * model.nbody * 6, 'body_force': batch_size * model.nbody * 6, 'ctrl': batch_size * model.nu, 'energy_output': batch_size * 2 if energy_storage_enabled(model) else 0, 'energy_stage': batch_size * 2 if energy_storage_enabled(model) else 0, 'energy_computed': batch_size * 2 if energy_storage_enabled(model) else 0, 'energy_body_mass_const': max(int(model.nbody) - 1, 1) if energy_storage_enabled(model) else 0, 'energy_gravity_const': 3 if energy_storage_enabled(model) else 0, 'energy_qpos_spring_const': max(int(model.nq), 1) if energy_storage_enabled(model) else 0, 'legacy_constraint_rhs': batch_size * int(model.nv) if legacy_joint_rows else 0, 'legacy_joint_lambda': batch_size * max(legacy_joint_rows, 1) if legacy_joint_rows else 0, 'legacy_canonical_rows': batch_size * max(legacy_row_count, 1) * (int(model.nv) + 5) if legacy_row_count else 0}, {'nq': profile.nq, 'nv': profile.nv, 'nbody': int(model.nbody), 'njnt': int(model.njnt), 'ngeom': int(model.ngeom), 'nsite': int(model.nsite)})
-        _original013_entry = _original013_construction(self, metadata={'model': model, 'profile': profile, 'batch_size': batch_size, 'mass_storage': requested_mass_storage, 'plugin_registrations': plugin_registrations, 'bundled_plugin_model': bundled_plugin_model, 'velocity_derivative_layout': velocity_derivative_layout, 'motor_model': motor_model, 'legacy_row_count': legacy_row_count, 'coupled_descriptor': (lowered_rows if needs_touch_grid_preflight or needs_cable_preflight else admission_rows) if is_integrated else None, 'limits': self.limits, 'effective_gmres_dimension': self._effective_gmres_dimension, 'effective_gmres_iterations': self._effective_gmres_iterations})
+        _original013_entry = _NoopConstruction013() if self._fast_math else _original013_construction(self, metadata={'model': model, 'profile': profile, 'batch_size': batch_size, 'mass_storage': requested_mass_storage, 'plugin_registrations': plugin_registrations, 'bundled_plugin_model': bundled_plugin_model, 'velocity_derivative_layout': velocity_derivative_layout, 'motor_model': motor_model, 'legacy_row_count': legacy_row_count, 'coupled_descriptor': (lowered_rows if needs_touch_grid_preflight or needs_cable_preflight else admission_rows) if is_integrated else None, 'limits': self.limits, 'effective_gmres_dimension': self._effective_gmres_dimension, 'effective_gmres_iterations': self._effective_gmres_iterations})
         try:
             with _original013_entry as _construct013:
                 self._state = DeviceState(model, profile, batch_size, qpos=qpos, qvel=qvel, limits=self.limits, _original013_before_device=_construct013.before_state_allocation)
@@ -541,7 +567,7 @@ class MetalSimulation:
                         self._fluid = MetalInertiaBoxFluid(model, batch_size, _original013_created=_construct013.scope.created)
                     if plan.is_stage_enabled('coupled_constraints'):
                         from mujoco_metal.coupled_constraints import MetalCoupledConstraints
-                        self._coupled_constraints = MetalCoupledConstraints(model, batch_size, limits=self.limits, mass_storage=requested_mass_storage, component_layout=self._smooth.mass_block_layout if self._component_mass_enabled else None, _original013_created=_construct013.scope.created, _original013_owner='_coupled_constraints')
+                        self._coupled_constraints = MetalCoupledConstraints(model, batch_size, limits=self.limits, mass_storage=requested_mass_storage, component_layout=self._smooth.mass_block_layout if self._component_mass_enabled else None, _original013_created=_construct013.scope.created, _original013_owner='_coupled_constraints', fast_math=self._fast_math)
                     if plan.is_stage_enabled('sensor_query'):
                         from mujoco_metal.sensors import SensorProgram
                         self._sensors = SensorProgram(model, batch_size, limits=self.limits, _original013_created=_construct013.scope.created, _original013_owner='_sensors')
@@ -592,7 +618,8 @@ class MetalSimulation:
                     from mujoco_metal.stepping import _euler_damping_dofs
                     layout = self._smooth.mass_block_layout
                     nr = int(self._coupled_constraints.descriptor.nr) if self._coupled_constraints is not None else 0
-                    self._component_solver = MetalComponentMassSolver(descriptor, layout, batch_size=batch_size, rhs_capacity=max(nr + 1, 1), euler_damping_dofs=_euler_damping_dofs(model), _original013_created=_construct013.scope.created)
+                    comp_rhs_cap = 1 if fast_single_rhs else max(nr + 1, 1)
+                    self._component_solver = MetalComponentMassSolver(descriptor, layout, batch_size=batch_size, rhs_capacity=comp_rhs_cap, euler_damping_dofs=_euler_damping_dofs(model), _original013_created=_construct013.scope.created)
                     self._component_solution_vector = _original013_direct_create('_component_solution_vector', torch.empty((batch_size, descriptor.nv), dtype=torch.float32, device=self._state._device))
                     self._component_solution_low_vector = _original013_direct_create('_component_solution_low_vector', torch.empty((batch_size, descriptor.nv), dtype=torch.float32, device=self._state._device))
                     if self._coupled_constraints is not None and self._coupled_constraints._component_mass_storage != 'block_sparse':
@@ -948,6 +975,8 @@ class MetalSimulation:
                 self._native_actuator_force = None
                 self._native_actuator_qfrc = None
                 self._last_native_actuator_outputs = {}
+                if self._fast_math and self._sensors is not None and int(model.nsensordata) > 0:
+                    self._sensordata = torch.zeros((batch_size, int(model.nsensordata)), dtype=torch.float32, device=self._state._device)
                 if self._native_actuator_plugins:
                     self._native_actuator_force = _original013_direct_create('_native_actuator_force', torch.zeros((batch_size, int(model.nu)), dtype=torch.float32, device=self._state._device))
                     self._native_actuator_qfrc = _original013_direct_create('_native_actuator_qfrc', torch.zeros_like(self._rhs))
@@ -2733,6 +2762,13 @@ class MetalSimulation:
         w = cc._workspace
         b = self.batch_size
         from mujoco_metal.contact_precision import RECORD_WORDS, axis_data
+        if getattr(cc, '_fast_newton_eligible', False) and 'contact_slot_active' in w:
+            cached = getattr(self, '_fast_contact_views_cache', None)
+            if cached is None:
+                slot_active = w['contact_slot_active'][:b * nc].reshape(b, nc)
+                cached = {'frame': w['contact_frame'][:b * nc * 12].reshape(b, nc, 12), 'force': w['out_contact_force'][:b * nc * 11].reshape(b, nc, 11), 'contact_mask': slot_active, 'row': slot_active, 'records': w['contact_row_data'][:b * nc * RECORD_WORDS].reshape(b, nc, RECORD_WORDS), 'packed': cc._constants['contact_condim'].reshape(-1), 'contact_condim': cc._constants['contact_condim'].reshape(nc, 3), 'mu': cc._constants['contact_friction'].reshape(nc, 5), 'pair_geoms': cc._constants['pair_geoms'].reshape(-1), 'pair_offset': cc._constants['pair_contact_offset'].reshape(-1), 'slot_pair': self._sen_slot_pair, 'pair_live': self._sen_pair_live, 'npairs': int(d.npairs)}
+                self._fast_contact_views_cache = cached
+            return cached
         row_data = axis_data(w['contact_row_data'], b, nc)
         return {'frame': w['contact_frame'][:b * nc * 12].reshape(b, nc, 12), 'force': w['out_contact_force'][:b * nc * 11].reshape(b, nc, 11), 'contact_mask': row_data[:, :, 0, 0], 'row': row_data[:, :, 0, 0], 'records': w['contact_row_data'][:b * nc * RECORD_WORDS].reshape(b, nc, RECORD_WORDS), 'packed': cc._constants['contact_condim'].reshape(-1), 'contact_condim': cc._constants['contact_condim'].reshape(nc, 3), 'mu': cc._constants['contact_friction'].reshape(nc, 5), 'pair_geoms': cc._constants['pair_geoms'].reshape(-1), 'pair_offset': cc._constants['pair_contact_offset'].reshape(-1), 'slot_pair': self._sen_slot_pair, 'pair_live': self._sen_pair_live, 'npairs': int(d.npairs)}
 
@@ -2827,12 +2863,13 @@ class MetalSimulation:
         eqr = None
         if cc is not None:
             d = cc.descriptor
-            lam_nr, lam_s = (int(d.nr), int(cc._debug_stride))
+            raw_stride = int(cc._debug_stride)
+            lam_nr, lam_s = (int(d.nr), -raw_stride if getattr(cc, '_fast_newton_eligible', False) else raw_stride)
             lam = cc._workspace['workspace_debug'].reshape(-1)
             eqr = cc._constants['eq_rowadr'].reshape(-1)
         jm, tm = self._limit_row_maps()
         contact = self._contact_views()
-        return program.run_acc_device(qpos, qvel, qacc, poses, qacc_low=qacc_low, xfrc=self._body_wrench, contact=contact, eq_rowadr=eqr, jnt_map=jm, ten_map=tm, slot_pair=self._sen_slot_pair, lam_raw=lam, lam_nr=lam_nr, lam_stride=lam_s, act_force=self._sen_act_force, qfrc_act=self._sen_qfrc_act, out=out, world_mask=world_mask)
+        return program.run_acc_device(qpos, qvel, qacc, poses, qacc_low=qacc_low, xfrc=self._body_wrench, contact=contact, eq_rowadr=eqr, jnt_map=jm, ten_map=tm, slot_pair=self._sen_slot_pair, lam_raw=lam, lam_nr=lam_nr, lam_stride=lam_s, act_force=self._sen_act_force, qfrc_act=self._sen_qfrc_act, out=out, world_mask=world_mask, fast_math=getattr(self, '_fast_math', False))
 
     def _capture_forward_position(self, qpos, dynamics):
         """Retain an actual forward POS stage for a later velocity-only refresh.
@@ -5486,3 +5523,390 @@ class MetalSimulation:
     def flexedge_velocity(self):
         """Current deformation rates of flex edges (B, nflexedge) or None."""
         return self._flex.flexedge_velocity if self._flex is not None else None
+
+    def _fast_path_eligible(self):
+        return bool(
+            getattr(self, '_fast_math', False)
+            and self._rk4 is None
+            and self._flex is None
+            and self._sleep_schedule is None
+            and self._cable is None
+            and not self._native_plugins
+            and getattr(self, '_step1_record', None) is None
+        )
+
+    def _midpoint_eligibility_fast(self, coupled):
+        torch = self._state._torch
+        d = self._midpoint.descriptor
+        elig = getattr(self, '_fast_midpoint_elig', None)
+        if elig is None:
+            elig = torch.ones((self.batch_size, d.nfree), dtype=torch.bool, device=self._state._device)
+            self._fast_midpoint_elig = elig
+            self._fast_islands_disabled = bool(int(self._mjmodel.opt.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_ISLAND))
+        elig.fill_(True)
+        if not isinstance(coupled, dict):
+            return elig
+        if self._fast_islands_disabled:
+            blocked_body = coupled.get('midpoint_blocked_body')
+            blocked_tree = coupled.get('midpoint_blocked_tree')
+            if blocked_body is not None:
+                for slot, body in enumerate(d.bodyid):
+                    elig[:, slot] &= blocked_body[:, int(body)] == 0
+            if blocked_tree is not None:
+                for slot, dof in enumerate(d.dofadr):
+                    tree = int(self._mjmodel.dof_treeid[int(dof)])
+                    if tree >= 0:
+                        elig[:, slot] &= blocked_tree[:, tree] == 0
+        else:
+            dof_island = coupled.get('dof_island')
+            if dof_island is not None:
+                for slot, dof in enumerate(d.dofadr):
+                    elig[:, slot] &= dof_island[:, int(dof)] < 0
+        return elig
+
+    def _fast_sensor_family_flags(self):
+        flags = getattr(self, '_cached_fast_sensor_flags', None)
+        if flags is not None:
+            return flags
+        program = self._sensors
+        if program is None or int(self._mjmodel.nsensordata) <= 0:
+            flags = (False, False, False, False)
+            self._cached_fast_sensor_flags = flags
+            return flags
+        types = np.asarray(program.descriptor.sensor_type, dtype=np.int32)
+        has_ordinary = bool(np.any(np.isin(types, (2, 3, 9, 10, 18, 19, 26, 27, 28, 29, 30, 31, 32, 45))))
+        has_state = bool(np.any(np.isin(types, (6, 8, 11, 12, 13, 14, 20, 21, 23, 24, 35, 36, 37, 38, 43, 44))))
+        has_rne_acc = bool(np.any(np.isin(types, (1, 4, 5, 15, 16, 17, 22, 25, 33, 34))))
+        needs_act_force = bool(np.any(np.isin(types, (15, 16, 17))))
+        flags = (has_ordinary, has_state, has_rne_acc, needs_act_force)
+        self._cached_fast_sensor_flags = flags
+        return flags
+
+    def _store_step_sensors_fast(self, qpos, qvel, dynamics, qacc):
+        """Zero-clone in-place sensor evaluation for fast_math=True stepping."""
+        program = self._sensors
+        if program is None or int(self._mjmodel.nsensordata) <= 0:
+            return
+        if int(self._mjmodel.opt.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_SENSOR):
+            return
+        torch = self._state._torch
+        if self._sensordata is None:
+            self._sensordata = torch.zeros((self.batch_size, int(self._mjmodel.nsensordata)), dtype=torch.float32, device=self._state._device)
+        sensor_poses = getattr(self, '_fast_sensor_poses', None)
+        if sensor_poses is None:
+            sensor_poses = dict(dynamics['poses'])
+            sensor_poses['cvel'] = dynamics['cvel']
+            sensor_poses['root_com'] = dynamics['root_com']
+            self._fast_sensor_poses = sensor_poses
+        has_ordinary, has_state, has_rne_acc, _ = self._fast_sensor_family_flags()
+        ordinary_stages = (mujoco.mjtStage.mjSTAGE_POS, mujoco.mjtStage.mjSTAGE_VEL)
+        out = program._s_state_out
+        if has_ordinary:
+            out = program.run_device(qpos, qvel, self._state._time, sensor_poses, stages=ordinary_stages, sensordata=out, fast_math=True)
+        if has_state:
+            ten_l = ten_v = act_l = act_v = None
+            kind = 0
+            if self._spatial_tendons is not None and self._spatial_kin is not None:
+                ten_l = self._spatial_kin['length'].reshape(self.batch_size, -1)
+                ten_v = self._spatial_kin['velocity'].reshape(self.batch_size, -1)
+            if self._actuators is not None:
+                kind = 1
+                kin = getattr(self, '_last_actuation_kin', None)
+                if kin is None:
+                    kin = self._actuators.run_kinematics(qpos, qvel, dynamics['poses'])
+                    self._last_actuation_kin = kin
+                act_l = kin['length'].reshape(self.batch_size, -1)
+                act_v = kin['velocity'].reshape(self.batch_size, -1)
+            mm = dynamics.get('mass_matrix')
+            mass_qvel = None
+            if mm is None and self._component_mass_enabled:
+                has_ke = getattr(self, '_fast_has_ke_sensor', None)
+                if has_ke is None:
+                    has_ke = bool(np.any(np.asarray(program.descriptor.sensor_type) == int(mujoco.mjtSensor.mjSENS_E_KINETIC)))
+                    self._fast_has_ke_sensor = has_ke
+                if has_ke:
+                    mass_qvel = self._smooth.mass_blocks_matvec_device(dynamics['mass_blocks'], qvel, tendon_armature_blocks=dynamics.get('tendon_armature_blocks'))
+            out = program.run_state_device(qpos, qvel, sensor_poses, mass_matrix=mm, mass_qvel=mass_qvel, ten_spa_len=ten_l, ten_spa_vel=ten_v, act_dyn_len=act_l, act_dyn_vel=act_v, act_kind=kind, out=out, stages=ordinary_stages, fast_math=True)
+        if has_rne_acc and qacc is not None:
+            cc = self._coupled_constraints
+            lam = None
+            lam_nr = lam_s = 0
+            eqr = None
+            if cc is not None:
+                d = cc.descriptor
+                raw_stride = int(cc._debug_stride)
+                lam_nr, lam_s = (int(d.nr), -raw_stride if getattr(cc, '_fast_newton_eligible', False) else raw_stride)
+                lam = cc._workspace['workspace_debug'].reshape(-1)
+                eqr = cc._constants['eq_rowadr'].reshape(-1)
+            jm, tm = self._limit_row_maps()
+            contact = self._contact_views()
+            out = program.run_acc_device(qpos, qvel, qacc, sensor_poses, qacc_low=None, xfrc=self._body_wrench, contact=contact, eq_rowadr=eqr, jnt_map=jm, ten_map=tm, slot_pair=self._sen_slot_pair, lam_raw=lam, lam_nr=lam_nr, lam_stride=lam_s, act_force=self._sen_act_force, qfrc_act=self._sen_qfrc_act, out=out, fast_math=True)
+        if self._has_touch_grid_sensors and qacc is not None:
+            out = self._run_touch_grid_into(sensor_poses, out, record_status=False)
+        if self._has_contact_sensors:
+            out = program.run_contact_device(sensor_poses, self._contact_views(), out=out, fast_math=True)
+        if self._has_ray_sensors or self._has_geomdist_sensors:
+            hull = program._sp_hull.reshape(-1)
+            hinfo = program._sp_hull_info.reshape(-1)
+            if self._has_ray_sensors:
+                out = program.run_rays_device(sensor_poses, hull, hinfo, out=out)
+            if self._has_geomdist_sensors:
+                out = program.run_geomdist_device(sensor_poses, hull, hinfo, out=out)
+        if 1 in self._history_program._kinds:
+            out = self._history_program.samples(out, self._state._history, self._state._time, kind=1)
+        if out is not self._sensordata:
+            self._sensordata.copy_(out)
+
+    def _fast_forward_core(self, qpos, qvel, *, capture_smooth_forces=False):
+        """Low-overhead MPS forward acceleration + coupled constraint solve."""
+        state = self._state
+        torch = state._torch
+        mpos = getattr(state, '_mpos', None)
+        mquat = getattr(state, '_mquat', None)
+        self._spatial_cache_key = None
+        dynamics = self._smooth.run_fast_device(qpos, qvel, mpos, mquat)
+        if self._component_mass_enabled and self._smooth._has_tendon_armature:
+            tendon_J = self._component_tendon_jacobian(qvel, dynamics['poses'])
+            dynamics['tendon_armature_blocks'] = self._smooth.project_tendon_armature_blocks(tendon_J)
+        _, _, _, needs_act_force = self._fast_sensor_family_flags()
+        if self._sensors is not None and needs_act_force:
+            self._lazy_sensor_scratch()
+            self._sen_act_force.zero_()
+            self._sen_qfrc_act.zero_()
+        if self._effective_implicit is not None:
+            self._velocity_derivative_values.clear_device()
+
+        rhs = self._rhs
+        torch.neg(dynamics['qfrc_bias'], out=rhs)
+        if capture_smooth_forces:
+            self._forward_stage_passive_force.zero_()
+            self._forward_stage_actuator_force.zero_()
+
+        if self._applied_force is not None and rhs.numel():
+            if self._passive is None and self.profile.passive_damping_enabled:
+                rhs.addcmul_(qvel, self._damping.unsqueeze(0), value=-1.0)
+            rhs.add_(self._applied_force)
+        if self._passive is not None:
+            passive, self._damping_tangent = self._passive.run_device(qpos, qvel, xfrc_applied=self._body_wrench, return_damping=True, mocap_pos=mpos, mocap_quat=mquat, poses=dynamics['poses'])
+            rhs.add_(passive)
+            if capture_smooth_forces:
+                self._forward_stage_passive_force.add_(passive)
+        if self._fluid is not None:
+            fluid_force = self._fluid.run_device(qpos, qvel, dynamics)
+            rhs.add_(fluid_force)
+            if capture_smooth_forces:
+                self._forward_stage_passive_force.add_(fluid_force)
+        if self._tendons is not None:
+            tendon_force, self._tendon_damping, tendon_armature = self._tendons.run_device(qpos, qvel)
+            rhs.add_(tendon_force)
+            if capture_smooth_forces:
+                self._forward_stage_passive_force.add_(tendon_force)
+            if not self._component_mass_enabled:
+                dynamics['mass_matrix'].add_(tendon_armature)
+        if self._spatial_tendons is not None:
+            self._spatial_jacobian(qvel, dynamics['poses'])
+            skin = self._spatial_kin
+            sforce, _, sarm = self._spatial_tendons.run_forces(skin, include_armature=not self._component_mass_enabled)
+            rhs.add_(sforce.reshape(rhs.shape))
+            if capture_smooth_forces:
+                self._forward_stage_passive_force.add_(sforce.reshape(rhs.shape))
+            sbias, _ = self._spatial_tendons.run_armature_bias(skin, qvel, dynamics['poses'], dynamics.get('cvel'), dynamics.get('root_com'), dynamics.get('cdof'), dynamics.get('cdof_dot'))
+            rhs.sub_(sbias.reshape(rhs.shape))
+            if not self._component_mass_enabled:
+                dynamics['mass_matrix'].add_(sarm.reshape(dynamics['mass_matrix'].shape))
+
+        has_ctrl_delay = 0 in self._history_program._kinds
+        controls = self._delayed_control(state._time) if has_ctrl_delay else self._control
+        if self._transmissions is not None:
+            t_qfrc = self._transmissions.run_device(qpos, qvel, controls, gravcomp=self._transmission_gravcomp(qpos, dynamics['poses']))
+            rhs.add_(t_qfrc)
+            if capture_smooth_forces:
+                self._forward_stage_actuator_force.add_(t_qfrc)
+            if self._sensors is not None and needs_act_force:
+                self._sen_act_force.add_(self._transmissions._last_force.reshape(self._sen_act_force.shape))
+                self._sen_qfrc_act.add_(t_qfrc.reshape(self._sen_qfrc_act.shape))
+        if self._actuators is not None:
+            actuator_force = self._actuation_force(qpos, qvel, dynamics['poses'])
+            rhs.add_(actuator_force)
+            if capture_smooth_forces:
+                self._forward_stage_actuator_force.add_(actuator_force)
+        if self._motor is not None:
+            m_qfrc = self._motor.run_device(controls)
+            rhs.add_(m_qfrc)
+            if capture_smooth_forces:
+                self._forward_stage_actuator_force.add_(m_qfrc)
+            if self._sensors is not None and needs_act_force:
+                if self._motor._last_force is not None:
+                    self._sen_act_force.add_(self._motor._last_force.reshape(self._sen_act_force.shape))
+                self._sen_qfrc_act.add_(m_qfrc.reshape(self._sen_qfrc_act.shape))
+
+        if capture_smooth_forces:
+            self._forward_stage_zero_constraint.copy_(rhs)
+
+        if self._component_mass_enabled:
+            qacc_smooth, solve_status = self._component_solver.solve_single_rhs_device(dynamics['mass_blocks'], rhs, tendon_armature_blocks=dynamics.get('tendon_armature_blocks'), fast_math=True)
+        else:
+            qacc_smooth, solve_status = self._solver.run_device(dynamics['mass_matrix'], rhs)
+
+        acceleration = qacc_smooth
+        coupled = None
+        qfrc_constraint = None
+        cc = self._coupled_constraints
+        if cc is not None:
+            self._coupled_solve_dispatches += 1
+            eq_active = getattr(state, '_eq_active', None)
+            _ten_J, _ten_L = self._spatial_for_coupled(qvel, dynamics['poses'])
+            cc_poses = getattr(self, '_fast_cc_poses', None)
+            if cc_poses is None:
+                cc_poses = dict(dynamics['poses'])
+                cc_poses['root_com'] = dynamics['root_com']
+                self._fast_cc_poses = cc_poses
+            if cc._fast_newton_eligible:
+                coupled = cc.run_fast_device(cc_poses, None if self._component_mass_enabled else dynamics['mass_matrix'], qacc_smooth, qpos, qvel, eq_active=eq_active, cvel=dynamics['cvel'], cdof=dynamics['cdof'], cdof_dot=dynamics['cdof_dot'], tendon_J_spatial=_ten_J, tendon_length_spatial=_ten_L, qacc_warmstart=state._qacc_warmstart, mass_blocks=dynamics.get('mass_blocks') if self._component_mass_enabled else None, tendon_armature_blocks=dynamics.get('tendon_armature_blocks') if self._component_mass_enabled else None)
+            else:
+                coupled = cc.run_device(cc_poses, None if self._component_mass_enabled else dynamics['mass_matrix'], rhs, qpos, qvel, eq_active=eq_active, cvel=dynamics['cvel'], cdof=dynamics['cdof'], cdof_dot=dynamics['cdof_dot'], tendon_J_spatial=_ten_J, tendon_length_spatial=_ten_L, qacc_warmstart=state._qacc_warmstart, component_solver=self._component_solver if self._component_mass_enabled else None, mass_blocks=dynamics.get('mass_blocks') if self._component_mass_enabled else None, tendon_armature_blocks=dynamics.get('tendon_armature_blocks') if self._component_mass_enabled else None)
+            self._last_coupled = coupled
+            self._last_coupled_generation = state.generation
+            acceleration = coupled['qacc']
+            qfrc_constraint = coupled['qfrc_constraint']
+            rhs.add_(qfrc_constraint)
+        elif self._contact is not None or self._joint_constraints is not None:
+            if self._contact is not None:
+                contact = self._contact.run_device(dynamics['poses'], dynamics['mass_matrix'], acceleration, qvel)
+                acceleration = contact['qacc']
+                qfrc_constraint = contact['qfrc_contact']
+                rhs.add_(qfrc_constraint)
+            if self._joint_constraints is not None:
+                constrained = self._joint_constraints.run_device(dynamics['mass_matrix'], rhs, qpos, qvel, qacc_warmstart=state._qacc_warmstart)
+                acceleration = constrained['qacc']
+                qfrc_constraint = constrained['qfrc_constraint']
+                rhs.add_(qfrc_constraint)
+        return (acceleration, solve_status, dynamics, coupled, qfrc_constraint)
+
+    def forward_fast(self, *, ctrl=None, qfrc_applied=None, xfrc_applied=None):
+        """Fast all-MPS forward dynamics pass for RL environments (fast_math=True)."""
+        if not self._fast_path_eligible():
+            if qfrc_applied is not None:
+                self._prepare_force(qfrc_applied)
+            if xfrc_applied is not None:
+                self._prepare_wrench(xfrc_applied)
+            return self.forward_skip(ctrl=ctrl)
+        if ctrl is not None:
+            self._prepare_control(ctrl)
+        if qfrc_applied is not None:
+            self._prepare_force(qfrc_applied)
+        if xfrc_applied is not None:
+            self._prepare_wrench(xfrc_applied)
+        state = self._state
+        acceleration, solve_status, dynamics, _, qfrc_constraint = self._fast_forward_core(state._qpos, state._qvel, capture_smooth_forces=True)
+        self._store_step_sensors_fast(state._qpos, state._qvel, dynamics, acceleration)
+        state._qacc.copy_(acceleration)
+        return {
+            'poses': dynamics['poses'],
+            'dynamics': dynamics,
+            'qfrc_passive': self._forward_stage_passive_force,
+            'qfrc_actuator': self._forward_stage_actuator_force,
+            'qfrc_smooth': self._forward_stage_zero_constraint,
+            'qacc': acceleration,
+            'qfrc_constraint': qfrc_constraint,
+            'status': solve_status,
+        }
+
+    def step_fast(self, steps=1, *, qfrc_applied=None, ctrl=None, xfrc_applied=None):
+        """Fast low-overhead MPS physics substepping for RL environments (fast_math=True)."""
+        if not self._fast_path_eligible():
+            return self.step(steps=steps, qfrc_applied=qfrc_applied, ctrl=ctrl, xfrc_applied=xfrc_applied)
+        if isinstance(steps, bool) or not isinstance(steps, numbers.Integral) or steps <= 0:
+            raise ValueError('steps must be a positive integer')
+        if xfrc_applied is not None:
+            self._prepare_wrench(xfrc_applied)
+        if ctrl is not None:
+            self._prepare_control(ctrl)
+        if qfrc_applied is not None:
+            self._prepare_force(qfrc_applied)
+
+        state = self._state
+        torch = state._torch
+        has_history = bool(self._history_program._kinds)
+        na = int(getattr(state, '_na', 0))
+        act_disabled = bool(int(self._mjmodel.opt.disableflags) & int(mujoco.mjtDisableBit.mjDSBL_ACTUATION))
+        is_implicitfast = int(self._mjmodel.opt.integrator) == int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+        euler_stage_enabled = self._euler_solver is not None or (self._component_mass_enabled and self.profile.execution_plan.is_stage_enabled('euler_damping'))
+
+        for _ in range(int(steps)):
+            qpos = state._qpos
+            qvel = state._qvel
+            pre_time = state._time.clone() if has_history else None
+            acceleration, solve_status, dynamics, coupled, _ = self._fast_forward_core(qpos, qvel, capture_smooth_forces=False)
+            self._store_step_sensors_fast(qpos, qvel, dynamics, acceleration)
+
+            integration_acceleration = acceleration
+            next_velocity = position_velocity = None
+            if self._effective_implicit is not None:
+                writer = self._velocity_derivative_values
+                self._accumulate_sparse_velocity_derivative(qpos, qvel, dynamics, writer)
+                if is_implicitfast and self._effective_implicit.can_solve_in_components(is_symmetric=True):
+                    operator_values = writer.values
+                else:
+                    operator_values = writer.symmetrize_lower_device() if is_implicitfast else writer.values
+                integration_acceleration = self._effective_implicit.solve_fast_device(dynamics['mass_blocks'], self._rhs, operator_values, float(self.profile.timestep), tendon_armature_blocks=dynamics.get('tendon_armature_blocks'), is_symmetric=is_implicitfast)[0]
+            elif self._implicitfast is not None:
+                if bool(getattr(self._implicitfast.descriptor, 'auto_derivative', False)):
+                    fluid_jac = self._fluid.run_derivative_device(qpos, qvel, dynamics, self._smooth, symmetrize=True) if self._fluid is not None else None
+                    implicit = self._implicitfast.run_device_auto(dynamics['mass_matrix'], self._rhs, self._damping_tangent if self._passive is not None else None, self._tendon_damping if self._tendons is not None else None, fluid_jacobian=fluid_jac, actuator_jacobian=getattr(self, '_actuator_velocity_derivative', None))
+                else:
+                    implicit = self._implicitfast.run_device(dynamics['mass_matrix'], self._rhs)
+                integration_acceleration = implicit['qacc']
+            elif self._implicit is not None:
+                if bool(getattr(self._implicit.descriptor, 'auto_derivative', False)):
+                    fluid_jac = self._fluid.run_derivative_device(qpos, qvel, dynamics, self._smooth) if self._fluid is not None else None
+                    bias_deriv = self._smooth.bias_derivative_device(qpos, qvel, dynamics)
+                    implicit = self._implicit.run_device_auto(dynamics['mass_matrix'], self._rhs, self._damping_tangent if self._passive is not None else None, self._tendon_damping if self._tendons is not None else None, fluid_jacobian=fluid_jac, bias_derivative=bias_deriv, actuator_jacobian=getattr(self, '_actuator_velocity_derivative', None))
+                else:
+                    implicit = self._implicit.run_device(dynamics['mass_matrix'], self._rhs)
+                integration_acceleration = implicit['qacc']
+
+            if self._midpoint is not None:
+                torch.add(self._rhs, dynamics['qfrc_bias'], out=self._damped_qvel)
+                midpoint = self._midpoint.run_device(qvel, integration_acceleration, acceleration, self._damped_qvel, dynamics['poses']['body_quat'], eligible_mask=self._midpoint_eligibility_fast(coupled))
+                next_velocity = midpoint['qvel_next']
+                position_velocity = midpoint['position_velocity']
+                acceleration = midpoint['qacc']
+
+            if euler_stage_enabled:
+                damping_source = self._damping_tangent if self._passive is not None else self._damping.unsqueeze(0)
+                if self._component_mass_enabled:
+                    self._component_damping_deriv.copy_(damping_source)
+                    diagonal_add = self._component_solver.build_euler_diagonal_device(self._component_damping_deriv, self.profile.timestep)
+                    integration_acceleration, _ = self._component_solver.solve_single_rhs_device(dynamics['mass_blocks'], self._rhs, tendon_armature_blocks=dynamics.get('tendon_armature_blocks'), diagonal_add=diagonal_add, allow_indefinite=True, fast_math=True)
+                else:
+                    self._effective_mass.copy_(dynamics['mass_matrix'])
+                    self._effective_mass.diagonal(dim1=1, dim2=2).add_(self.profile.timestep * damping_source if self._passive is not None else self._implicit_damping)
+                    integration_acceleration, _ = self._euler_solver.run_device(self._effective_mass, self._rhs)
+
+            if self._actuators is not None and na > 0 and (not act_disabled):
+                new_act = self._actuators.advance(state._act, self._act_dot, self._act_vel)
+                state._act.copy_(new_act)
+
+            if coupled is not None and 'status' in coupled:
+                state._status.copy_(coupled['status'])
+            else:
+                state._status.zero_()
+            self._integrator.run_fast_inplace_device(
+                qpos,
+                qvel,
+                integration_acceleration,
+                acceleration,
+                state._qacc,
+                state._qacc_warmstart,
+                state._time,
+                state._status,
+                next_velocity=next_velocity,
+                position_velocity=position_velocity,
+            )
+            if has_history:
+                torch.eq(state._status, 0, out=self._success)
+                self._record_delay(pre_time, self._success)
+            state._generation += 1
+
+        return state._status

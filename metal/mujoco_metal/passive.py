@@ -224,6 +224,11 @@ class MetalPassiveForces:
         self._wrench = _original013_create('_wrench', torch.zeros((self.batch_size or 1, self._meta.nbody, 6), dtype=torch.float32, device=self._device))
         self._gravcomp_output = _original013_create('_gravcomp_output', torch.zeros((self.batch_size, max(self._meta.nv, 1)), dtype=torch.float32, device=self._device)) if self.batch_size is not None else None
         self._gravcomp_zero_wrench = _original013_create('_gravcomp_zero_wrench', torch.zeros((self.batch_size, self._meta.nbody, 6), dtype=torch.float32, device=self._device)) if self.batch_size is not None else None
+        self._has_body_gravcomp = bool(np.any(self._meta.body_gravcomp != 0))
+        self._dims_all_ones = True
+        self._gravcomp_dims_all_ones = True
+        self._last_sleep_filter = 0
+        self._gravcomp_zeroed = True
 
     def _ensure_gravcomp_batch(self, batch):
         passive_workspace_sizes(self._meta, batch)
@@ -250,16 +255,21 @@ class MetalPassiveForces:
             raise ValueError('passive force batch differs from its prepared workspace')
         if self._dims.numel() != 7 + b:
             self._dims = torch.tensor(self._dims_base + [1] * b, dtype=torch.int32, device=self._device)
+            self._dims_all_ones = True
         if self._projection_dims.numel() != 4 + b:
             self._projection_dims = torch.tensor(self._projection_dims_base + [1] * b, dtype=torch.int32, device=self._device)
+            self._dims_all_ones = True
         if world_mask is None:
-            self._dims[7:].fill_(1)
-            self._projection_dims[4:].fill_(1)
+            if not self._dims_all_ones:
+                self._dims[7:].fill_(1)
+                self._projection_dims[4:].fill_(1)
+                self._dims_all_ones = True
         else:
             if not isinstance(world_mask, torch.Tensor) or world_mask.dtype != torch.int32 or world_mask.device.type != 'mps' or (tuple(world_mask.shape) != (b,)) or (not world_mask.is_contiguous()):
                 raise ValueError('world_mask must be contiguous int32 MPS with shape (batch,)')
             self._dims[7:].copy_(world_mask)
             self._projection_dims[4:].copy_(world_mask)
+            self._dims_all_ones = False
         _validate_workspace_index_capacity(b, {**passive_workspace_sizes(self._meta, b), 'qpos': b * self._meta.nq, 'qvel': b * self._meta.nv, 'wrenches': b * self._meta.nbody * 6, 'forces': b * self._meta.nv}, {'nq': self._meta.nq, 'nv': self._meta.nv, 'nbody': self._meta.nbody, 'njnt': self._meta.njnt})
         for name, value in (('qpos', qpos), ('qvel', qvel)):
             if value.device.type != 'mps' or value.dtype != torch.float32 or (not value.is_contiguous()):
@@ -299,18 +309,23 @@ class MetalPassiveForces:
         else:
             body_count = dof_ids = dof_count = self._dummy_int
             body_ids = self._dummy_int
-        self._sleep_filter.fill_(int(sleep_filter))
-        self._kernel(qpos.reshape(-1) if self._meta.nq else self._dummy, qvel.reshape(-1) if self._meta.nv else self._dummy, self._qadr, self._dadr, self._type, self._ref, self._stiff, self._spoly, self._damp, self._dpoly, self._dims, self._body_jntadr, self._body_jntnum, body_ids.reshape(-1) if sleep_filter else self._dummy_int, body_count, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_count, self._sleep_filter, out.reshape(-1) if self._meta.nv else self._dummy, deriv.reshape(-1) if self._meta.nv else self._dummy, threads=(b,), group_size=(1,))
+        if self._last_sleep_filter != int(sleep_filter):
+            self._sleep_filter.fill_(int(sleep_filter))
+            self._last_sleep_filter = int(sleep_filter)
+        gs = (min(64, max(b, 1)),)
+        self._kernel(qpos.reshape(-1) if self._meta.nq else self._dummy, qvel.reshape(-1) if self._meta.nv else self._dummy, self._qadr, self._dadr, self._type, self._ref, self._stiff, self._spoly, self._damp, self._dpoly, self._dims, self._body_jntadr, self._body_jntnum, body_ids.reshape(-1) if sleep_filter else self._dummy_int, body_count, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_count, self._sleep_filter, out.reshape(-1) if self._meta.nv else self._dummy, deriv.reshape(-1) if self._meta.nv else self._dummy, threads=(b,), group_size=gs)
         if self._meta.nv and self._meta.nbody > 1:
             if poses is None:
-                poses = self._fk.run_device(qpos, mocap_pos, mocap_quat, tree_awake=awake_lists.get('tree_awake') if sleep_filter else None, world_mask=world_mask)
+                if xfrc_applied is not None or self._has_body_gravcomp:
+                    poses = self._fk.run_device(qpos, mocap_pos, mocap_quat, tree_awake=awake_lists.get('tree_awake') if sleep_filter else None, world_mask=world_mask)
             else:
                 required_pose_shapes = {'body_quat': (b, self._meta.nbody, 4), 'inertial_pos': (b, self._meta.nbody, 3), 'joint_anchor': (b, self._meta.njnt, 3), 'joint_axis': (b, self._meta.njnt, 3)}
                 for name, shape in required_pose_shapes.items():
                     value = poses.get(name) if isinstance(poses, dict) else None
                     if not isinstance(value, torch.Tensor) or tuple(value.shape) != shape or value.device.type != 'mps' or (value.dtype != torch.float32) or (not value.is_contiguous()):
                         raise ValueError(f'cached poses.{name} must be contiguous float32 MPS {shape}')
-            self._projection_kernel(self._body_parentid, self._body_jntadr, self._body_jntnum, self._jnt_bodyid, self._type, self._dadr, poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), self._body_mass, self._body_gravcomp, self._gravity, wrench, self._projection_dims, body_ids.reshape(-1) if sleep_filter else self._dummy_int, body_count, self._sleep_filter, out.reshape(-1), self._projection_accumulate, self._jnt_actgravcomp, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_count, threads=(b,), group_size=(1,))
+            if xfrc_applied is not None or self._has_body_gravcomp:
+                self._projection_kernel(self._body_parentid, self._body_jntadr, self._body_jntnum, self._jnt_bodyid, self._type, self._dadr, poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), self._body_mass, self._body_gravcomp, self._gravity, wrench, self._projection_dims, body_ids.reshape(-1) if sleep_filter else self._dummy_int, body_count, self._sleep_filter, out.reshape(-1), self._projection_accumulate, self._jnt_actgravcomp, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, dof_count, threads=(b,), group_size=gs)
         return (out, deriv) if return_damping else out
 
     def gravcomp_device(self, qpos, mocap_pos=None, mocap_quat=None, *, poses=None, world_mask=None, awake_lists=None):
@@ -331,12 +346,16 @@ class MetalPassiveForces:
         self._ensure_gravcomp_batch(b)
         if self._gravcomp_dims.numel() != 4 + b:
             self._gravcomp_dims = torch.tensor([self._meta.nbody, self._meta.njnt, self._meta.nv, self._projection_dims_base[3]] + [1] * b, dtype=torch.int32, device=self._device)
+            self._gravcomp_dims_all_ones = True
         if world_mask is None:
-            self._gravcomp_dims[4:].fill_(1)
+            if not self._gravcomp_dims_all_ones:
+                self._gravcomp_dims[4:].fill_(1)
+                self._gravcomp_dims_all_ones = True
         else:
             if not isinstance(world_mask, torch.Tensor) or world_mask.dtype != torch.int32 or world_mask.device.type != 'mps' or (tuple(world_mask.shape) != (b,)) or (not world_mask.is_contiguous()):
                 raise ValueError('world_mask must be contiguous int32 MPS with shape (batch,)')
             self._gravcomp_dims[4:].copy_(world_mask)
+            self._gravcomp_dims_all_ones = False
         out = self._gravcomp_output
         sleep_filter = awake_lists is not None and awake_lists.get('tree_awake') is not None
         if sleep_filter:
@@ -353,7 +372,15 @@ class MetalPassiveForces:
                 raise ValueError('awake_lists has invalid body/dof/count dimensions')
         else:
             body_ids = dof_ids = counts = self._dummy_int
-        self._sleep_filter.fill_(int(sleep_filter))
+        if self._last_sleep_filter != int(sleep_filter):
+            self._sleep_filter.fill_(int(sleep_filter))
+            self._last_sleep_filter = int(sleep_filter)
+        if not self._has_body_gravcomp:
+            if not self._gravcomp_zeroed:
+                out.zero_()
+                self._gravcomp_zeroed = True
+            return out
+        self._gravcomp_zeroed = False
         if world_mask is None and (not sleep_filter):
             out.zero_()
         if nv == 0:
@@ -370,5 +397,5 @@ class MetalPassiveForces:
                     raise ValueError(f'cached poses.{name} must be contiguous float32 MPS {shape}')
         if self._meta.nbody <= 1:
             return out
-        self._projection_kernel(self._body_parentid, self._body_jntadr, self._body_jntnum, self._jnt_bodyid, self._type, self._dadr, poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), self._body_mass, self._body_gravcomp, self._gravity, self._gravcomp_zero_wrench.reshape(-1), self._gravcomp_dims, body_ids.reshape(-1) if sleep_filter else self._dummy_int, counts if sleep_filter else self._dummy_int, self._sleep_filter, out.reshape(-1), self._projection_clear, self._jnt_actgravcomp, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, counts if sleep_filter else self._dummy_int, threads=(b,), group_size=(1,))
+        self._projection_kernel(self._body_parentid, self._body_jntadr, self._body_jntnum, self._jnt_bodyid, self._type, self._dadr, poses['body_quat'].reshape(-1), poses['inertial_pos'].reshape(-1), poses['joint_anchor'].reshape(-1), poses['joint_axis'].reshape(-1), self._body_mass, self._body_gravcomp, self._gravity, self._gravcomp_zero_wrench.reshape(-1), self._gravcomp_dims, body_ids.reshape(-1) if sleep_filter else self._dummy_int, counts if sleep_filter else self._dummy_int, self._sleep_filter, out.reshape(-1), self._projection_clear, self._jnt_actgravcomp, dof_ids.reshape(-1) if sleep_filter else self._dummy_int, counts if sleep_filter else self._dummy_int, threads=(b,), group_size=(min(64, max(b, 1)),))
         return out

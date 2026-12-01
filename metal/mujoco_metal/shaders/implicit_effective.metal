@@ -40,6 +40,28 @@ kernel void effective_validate_edge_values(
     if (!ie_finite(edge_values[base+e])) { status[world]=1; return; }
 }
 
+kernel void effective_scatter_diagonal(
+    device const float* edge_values [[buffer(0)]],
+    device const int* edge_rows [[buffer(1)]],
+    constant int* dims [[buffer(2)]],
+    constant float* params [[buffer(3)]],
+    device float* diagonal_out [[buffer(4)]],
+    device int* status [[buffer(5)]],
+    uint world [[thread_position_in_grid]]) {
+  int nv=dims[0], edge_count=dims[1], batch=dims[2];
+  if (int(world)>=batch) return;
+  int out_stride=max(nv,1);
+  int out_base=int(world)*out_stride;
+  int edge_base=int(world)*max(edge_count,1);
+  float dt=params[0];
+  for (int e=0; e<edge_count; ++e) {
+    float val=edge_values[edge_base+e];
+    if (!ie_finite(val)) { status[world]=1; return; }
+    int dof=edge_rows[e];
+    if (dof>=0 && dof<nv) diagonal_out[out_base+dof]-=dt*val;
+  }
+}
+
 kernel void effective_coo_matvec(
     device const float* basis [[buffer(0)]],
     device const float* edge_values [[buffer(1)]],
